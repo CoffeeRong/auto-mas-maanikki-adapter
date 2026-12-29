@@ -2,16 +2,22 @@
 
 # auto-mas-maanikki-adapter
 
-面向 AUTO-MAS `5.10`（`auto-mas-core>=5.10.0b2,<5.11`）的 **[MaaNikki](https://github.com/architect9331/MaaNikki)** 专项适配插件，通过 MaaNikki 公开自动化契约接入 AUTO-MAS 调度队列、日志记录、历史归档与通知推送。
+面向 [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS) `5.10`（`auto-mas-core>=5.10.0b2,<5.11`）的 **[MaaNikki](https://github.com/architect9331/MaaNikki)** 专项适配插件，通过 MaaNikki 公开自动化契约接入 AUTO-MAS 调度队列、日志记录、历史归档与通知推送。
 
-## 适配项目
+## 适配与关联项目
 
-本插件需配合 **MaaNikki** 客户端使用，欢迎大家下载体验与使用：
+本插件用于将 **MaaNikki** 接入 **AUTO-MAS** 统一调度，欢迎大家下载体验与使用：
 
 - [MaaNikki](https://github.com/architect9331/MaaNikki) ![Pipeline](https://img.shields.io/badge/Pipeline-%23876f69?logo=paddypower&logoColor=%23FFFFFF) ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-8A2BE2?logo=typescript) ![Rust](https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white) ![license](https://img.shields.io/github/license/architect9331/MaaNikki) ![activity](https://img.shields.io/github/commit-activity/m/architect9331/MaaNikki?color=%23ff69b4) ![stars](https://img.shields.io/github/stars/architect9331/MaaNikki?style=social) [![mirrorc](https://raw.githubusercontent.com/MaaXYZ/MaaFramework/main/docs/static/mirrorc-zh.svg)](https://mirrorchyan.com/zh/projects?rid=MaaNikki&source=auto-mas-maanikki-adapter) [![website](https://img.shields.io/badge/https://maanikki.cn-%234285F4)](https://maanikki.cn)  
     《无限暖暖》(Infinity Nikki) 小助手。图像识别 + 模拟控制，覆盖前后台日常自动化、多目标收集与养成规划、搭配计算、大世界采集与路线编辑。由 MaaFramework 与 MXU 强力驱动！
 
-> 欢迎前往 [项目官网](https://maanikki.cn) · [GitHub Releases](https://github.com/architect9331/MaaNikki/releases) · [Mirror酱高速下载](https://mirrorchyan.com/zh/projects?rid=MaaNikki&source=auto-mas-maanikki-adapter) 获取最新版 MaaNikki，也欢迎加入 QQ 交流群 `654174255` 交流反馈，觉得好用的话欢迎点个 ⭐ Star 支持！
+- [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS) ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white) ![license](https://img.shields.io/github/license/AUTO-MAS-Project/AUTO-MAS) ![activity](https://img.shields.io/github/commit-activity/m/AUTO-MAS-Project/AUTO-MAS?color=%23ff69b4) ![stars](https://img.shields.io/github/stars/AUTO-MAS-Project/AUTO-MAS?style=social) [![mirrorc](https://raw.githubusercontent.com/MaaXYZ/MaaFramework/main/docs/static/mirrorc-zh.svg)](https://mirrorchyan.com/zh/projects?rid=AUTO-MAS&source=auto-mas-maanikki-adapter) [![website](https://img.shields.io/badge/https://doc.auto--mas.top-%234285F4)](https://doc.auto-mas.top)  
+    多脚本多配置统一管理与自动化工具，你的脚本管家。内置 MaaFramework 组件，拓展脚本能力边界！
+
+> - **MaaNikki**：[项目官网](https://maanikki.cn) · [GitHub Releases](https://github.com/architect9331/MaaNikki/releases) · [Mirror酱高速下载](https://mirrorchyan.com/zh/projects?rid=MaaNikki&source=auto-mas-maanikki-adapter) · QQ 交流群 `654174255`
+> - **AUTO-MAS**：[官方文档](https://doc.auto-mas.top) · [GitHub Releases](https://github.com/AUTO-MAS-Project/AUTO-MAS/releases) · [Mirror酱高速下载](https://mirrorchyan.com/zh/projects?rid=AUTO-MAS&source=auto-mas-maanikki-adapter) · QQ 交流群 [957750551](https://qm.qq.com/q/bd9fISNoME)
+>
+> 欢迎大家下载使用，觉得好用的话欢迎给两个项目点个 ⭐ Star 支持！
 
 ## 功能特性
 
@@ -23,7 +29,7 @@
 
 ## 前置要求
 
-- **AUTO-MAS**：`v5.10.0-beta.2` 及以上 5.10 系列（`auto-mas-core>=5.10.0b2,<5.11`），Python 3.12。
+- **[AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS)**：`v5.10.0-beta.2` 及以上 5.10 系列（`auto-mas-core>=5.10.0b2,<5.11`），Python 3.12。
 - **[MaaNikki](https://github.com/architect9331/MaaNikki)**：支持 `--list-instances`、`--autostart`、`--control-file`、`--run-report` 与 `POST /api/system/stop-and-quit` 公开契约的发行版本。
 
 ## 快速上手
