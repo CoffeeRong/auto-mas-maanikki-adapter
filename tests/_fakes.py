@@ -1,4 +1,4 @@
-"""轻量 auto-mas-core 5.10.0b4 契约替身与确定性时钟/进程/HTTP 假对象。"""
+"""轻量 auto-mas-core 5.10.0b2+ 契约替身与确定性时钟/进程/HTTP 假对象。"""
 
 from __future__ import annotations
 
@@ -219,7 +219,7 @@ def make_report_json(
 
 
 def install_auto_mas_core_stub() -> None:
-    """在未安装真实 ``auto-mas-core==5.10.0b4`` 的环境下注入兼容契约替身。"""
+    """在未安装真实 ``auto-mas-core>=5.10.0b2,<5.11`` 的环境下注入兼容契约替身。"""
     if "auto_mas_core" in sys.modules or importlib.util.find_spec("auto_mas_core") is not None:
         return
 
@@ -236,11 +236,6 @@ def install_auto_mas_core_stub() -> None:
         AUTO_PROXY = "AutoProxy"
         SCRIPT_CONFIG = "ScriptConfig"
         SCRIPT_VIEW = "ScriptView"
-
-    class UserConfigMode(StrEnum):
-        SCRIPT = "shared"
-        USER = "independent"
-        DIRECT = "native"
 
     class TagItem(BaseModel):
         text: str
@@ -375,7 +370,7 @@ def install_auto_mas_core_stub() -> None:
             name: str = "新用户"
             enabled: bool = True
             config_path: str = ""
-            mode: UserConfigMode = UserConfigMode.SCRIPT
+            mode: Literal["脚本", "用户", "直控"] = "脚本"
             if_quick_config: bool = True
             proxy_status: str = ""
             last_result: str = ""
@@ -475,7 +470,6 @@ def install_auto_mas_core_stub() -> None:
 
     _ns = {
         "TaskMode": TaskMode,
-        "UserConfigMode": UserConfigMode,
         "TagItem": TagItem,
         "GameBinding": GameBinding,
         "ConfigCollection": ConfigCollection,
@@ -801,7 +795,6 @@ def install_auto_mas_core_stub() -> None:
             "TaskScriptItem": TaskScriptItem,
             "TaskUserItem": TaskUserItem,
             "UiVisibility": UiVisibility,
-            "UserConfigMode": UserConfigMode,
             "UserEntry": UserEntry,
             "UserExpander": UserExpander,
             "Virtual": Any,

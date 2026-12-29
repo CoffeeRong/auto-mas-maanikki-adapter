@@ -7,6 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
+from enum import StrEnum
 from pathlib import Path
 from unittest import mock
 
@@ -14,10 +15,10 @@ from _fakes import install_auto_mas_core_stub
 
 install_auto_mas_core_stub()
 
-from auto_mas_core import RestoreContext, UiVisibility, UserConfigMode
+from auto_mas_core import RestoreContext, UiVisibility
 from pydantic import ValidationError
 
-from maanikki_adapter.config import MaaNikkiConfig, MaaNikkiUserConfig
+from maanikki_adapter.config import DIRECT_MODE, MaaNikkiConfig, MaaNikkiUserConfig
 from maanikki_adapter.restore import NATIVE_RESTORE_POOL, resolve_native_config_path
 
 
@@ -42,7 +43,7 @@ class TestConfigAndRestore(unittest.IsolatedAsyncioTestCase):
                 notes="主力号",
             )
         )
-        self.assertIs(user.info.mode, UserConfigMode.DIRECT)
+        self.assertEqual(user.info.mode, DIRECT_MODE)
         self.assertIs(user._hide_game_binding(), UiVisibility.HIDE)
         self.assertIs(user._hide_quick_config(), UiVisibility.HIDE)
         self.assertIs(user._hide_plan_id(), UiVisibility.HIDE)
@@ -52,8 +53,19 @@ class TestConfigAndRestore(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tags["期限：无限"], "default")
         self.assertEqual(tags["主力号"], "default")
 
+        # 兼容 5.10.0b4+ StrEnum 形态的 UserConfigMode.DIRECT ("native")
+        class _CompatMode(StrEnum):
+            DIRECT = "native"
+
+        user_from_enum = MaaNikkiUserConfig(
+            info=MaaNikkiUserConfig.Info(mode=_CompatMode.DIRECT)
+        )
+        self.assertEqual(user_from_enum.info.mode, "native")
+
         with self.assertRaises(ValidationError):
             MaaNikkiUserConfig(info=MaaNikkiUserConfig.Info(mode="shared"))
+        with self.assertRaises(ValidationError):
+            MaaNikkiUserConfig(info=MaaNikkiUserConfig.Info(mode="脚本"))
 
         meta = MaaNikkiUserConfig.Info.model_fields["instance_name"].metadata
         select_meta = next((m for m in meta if getattr(m, "option_source", None) == "instances"), None)

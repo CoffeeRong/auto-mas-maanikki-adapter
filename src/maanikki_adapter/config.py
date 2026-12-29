@@ -1,4 +1,4 @@
-"""L2：MaaNikki 纯声明式配置模型（对齐 AUTO-MAS 5.10.0b4）。"""
+"""L2：MaaNikki 纯声明式配置模型（兼容 AUTO-MAS >=5.10.0b2,<5.11）。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from auto_mas_core import (
     ScriptEntry,
     TagItem,
     UiVisibility,
-    UserConfigMode,
     UserEntry,
     collection,
     select,
@@ -22,23 +21,24 @@ from pydantic import BeforeValidator, Field, field_validator
 
 from .contract import DEFAULT_EXE_NAME, PartialFailurePolicy
 
+DIRECT_MODE: Literal["native"] = "native"
+
 _DIRECT_MODE_ALIASES = frozenset(
     {
-        UserConfigMode.DIRECT,
-        UserConfigMode.DIRECT.value,
+        DIRECT_MODE,
         "直控",
     }
 )
 
 
-def normalize_direct_mode(value: object) -> UserConfigMode:
-    """将兼容旧值归一为 ``UserConfigMode.DIRECT``，拒绝不支持的来源。
+def normalize_direct_mode(value: object) -> Literal["native"]:
+    """将兼容旧值（含 ``"直控"`` 与 ``StrEnum`` 原生值 ``"native"``）归一为 ``"native"``，拒绝不支持的来源。
 
     Args:
         value: 配置读入或提交的来源值。
 
     Returns:
-        归一后的 :attr:`UserConfigMode.DIRECT`。
+        归一后的 ``"native"``。
 
     Raises:
         ValueError: 收到非原生直控的配置来源（如 ``shared`` / ``independent``）。
@@ -46,11 +46,9 @@ def normalize_direct_mode(value: object) -> UserConfigMode:
     if isinstance(value, str):
         stripped = value.strip()
         if stripped in _DIRECT_MODE_ALIASES:
-            return UserConfigMode.DIRECT
-    if value in _DIRECT_MODE_ALIASES:
-        return UserConfigMode.DIRECT
+            return DIRECT_MODE
     raise ValueError(
-        f"MaaNikki 仅支持原生直控模式（{UserConfigMode.DIRECT.value}），不支持: {value!r}"
+        f"MaaNikki 仅支持原生直控模式（{DIRECT_MODE}），不支持: {value!r}"
     )
 
 
@@ -96,11 +94,11 @@ class MaaNikkiUserConfig(UserEntry):
 
     class Info(UserEntry.Info):
         mode: Annotated[
-            Literal[UserConfigMode.DIRECT],
+            Literal["native"],
             BeforeValidator(normalize_direct_mode),
             select(),
         ] = Field(
-            default=UserConfigMode.DIRECT,
+            default=DIRECT_MODE,
             description="配置来源（MaaNikki 仅支持原生直控）",
         )
         if_quick_config: bool = Field(

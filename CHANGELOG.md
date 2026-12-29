@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.0b3] - 2026-12-29
+
+- 修复 AUTO-MAS 插件市场合规校验 `BASE-S03`：将 `auto-mas-core` 依赖约束从 `==5.10.0b4` 调整为 `>=5.10.0b2,<5.11`，对齐目标宿主版本并兼容 5.10 系列后续测试版与正式版。
+- 修复 AUTO-MAS 插件市场合规校验 `BASE-S06`：移除对目标宿主 SDK `5.10.0b2` 未公开导出的 `auto_mas_core.UserConfigMode` 的运行期导入，改用 `Literal["native"]` 收窄 `MaaNikkiUserConfig.Info.mode`（兼容 `"native"`、`"直控"` 与 `5.10.0b4+` `StrEnum` 值）。
+
 ## [0.1.0b2] - 2026-12-29
 
 - 新增随 wheel 打包的 MaaNikki 官方市场封面图标 `auto_mas_icon.png`（`384×384` 静态 RGBA PNG，196 KiB，符合 AUTO-MAS 插件索引 `icon.py` 规范）。

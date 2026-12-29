@@ -2,19 +2,19 @@
 
 # auto-mas-maanikki-adapter
 
-面向 AUTO-MAS `5.10.0b4` 的 **MaaNikki** 专项适配插件，通过 MaaNikki 公开自动化契约接入 AUTO-MAS 调度队列、日志记录、历史归档与通知推送。
+面向 AUTO-MAS `5.10`（`auto-mas-core>=5.10.0b2,<5.11`）的 **MaaNikki** 专项适配插件，通过 MaaNikki 公开自动化契约接入 AUTO-MAS 调度队列、日志记录、历史归档与通知推送。
 
 ## 功能特性
 
-- **主仓零改动 & 纯声明式 UI**：仅依赖 `auto-mas-core==5.10.0b4` 公开 SDK 契约，零前端构建产物，由宿主 `ConfigEditor.vue` 原生渲染配置页与动态实例下拉列表。
+- **主仓零改动 & 纯声明式 UI**：仅依赖 `auto-mas-core>=5.10.0b2,<5.11` 公开 SDK 契约，零前端构建产物，由宿主 `ConfigEditor.vue` 原生渲染配置页与动态实例下拉列表。
 - **严格黑箱边界**：仅消费 MaaNikki 公开契约（`--list-instances`、`--control-file`、`--run-report`、标准退出码 `0/2/1/10/130`、回环 `POST /api/system/stop-and-quit` + `X-Stop-Token` 以及 `/api/maa/state`、`/api/logs`），绝不偷读私有账本。
 - **完整调度与收尾**：支持托管级重试矩阵（重启更新不扣次、同类错误去重收口、部分失败策略可选）、卡死/总超时单看门狗、手动取消后受保护优雅停机与托管/账号双通道结构化通知。
 - **托管级原生配置备份与恢复**：在托管级 `native` 恢复池中备份与原子还原 `config/mxu-*.json`，上游 JSON 损坏时响亮报错。
-- **不涉及切号**：账号配置收窄为 `UserConfigMode.DIRECT`（原生直控）。
+- **不涉及切号**：账号配置收窄为 `"native"`（原生直控，兼容旧值 `"直控"`）。
 
 ## 前置要求
 
-- **AUTO-MAS**：`v5.10.0-beta.4`（`auto-mas-core==5.10.0b4`），Python 3.12。
+- **AUTO-MAS**：`v5.10.0-beta.2` 及以上 5.10 系列（`auto-mas-core>=5.10.0b2,<5.11`），Python 3.12。
 - **MaaNikki**：支持 `--list-instances`、`--autostart`、`--control-file`、`--run-report` 与 `POST /api/system/stop-and-quit` 公开契约的发行版本。
 
 ## 快速上手
@@ -36,7 +36,7 @@
 ## 本地开发与测试
 
 ```powershell
-# 运行单元测试（无宿主环境时自动使用 5.10.0b4 契约替身）
+# 运行单元测试（无宿主环境时自动使用 5.10.0b2+ 契约替身）
 pytest -q
 
 # 构建 sdist 与 wheel 并做严格元数据校验

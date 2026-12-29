@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-mas-maanikki-adapter"
-version = "0.1.0b2"
+version = "0.1.0b3"
 description = "AUTO-MAS MaaNikki 专项适配插件（基于公开自动化契约与纯声明式 UI）"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "半糖咖啡 (CoffeeRong)" }]
 keywords = ["auto-mas-plugin", "auto-mas-id:maanikki_adapter"]
 dependencies = [
-    "auto-mas-core==5.10.0b4",
+    "auto-mas-core>=5.10.0b2,<5.11",
 ]
 
 [project.urls]

@@ -279,7 +279,7 @@ async def _append_phase_log(
     lines: list[str],
     started_at: datetime,
 ) -> LogRecord:
-    """使用 5.10.0b4 新版 ``logs.add(LogRecord, payload=...)`` 集合接口提交阶段日志。"""
+    """使用 ``logs.add(LogRecord, payload=...)`` 集合接口提交阶段日志。"""
     uid = user.logs.add(
         LogRecord,
         payload={

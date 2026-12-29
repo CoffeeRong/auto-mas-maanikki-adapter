@@ -1,4 +1,4 @@
-"""L4：MaaNikki AUTO-MAS 专项适配插件声明（对齐 5.10.0b4 SDK 契约）。"""
+"""L4：MaaNikki AUTO-MAS 专项适配插件声明（兼容 auto-mas-core >=5.10.0b2,<5.11）。"""
 
 from __future__ import annotations
 
