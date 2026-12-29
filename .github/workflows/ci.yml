@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: Test & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Run unit tests (stub contract suite)
+        env:
+          PYTHONPATH: src${{ runner.os == 'Windows' && ';' || ':' }}tests
+        run: |
+          uv run --python 3.12 --no-project --with pydantic --with httpx --with pytest --with pytest-asyncio pytest -q
+
+      - name: Run Ruff lint
+        run: uvx ruff check src tests
+
+      - name: Build sdist and wheel
+        run: uv build --python 3.12 --sdist --wheel
+
+      - name: Check distribution metadata with twine
+        run: uvx twine check --strict dist/*

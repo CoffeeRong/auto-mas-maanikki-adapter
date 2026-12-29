@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "auto-mas-maanikki-adapter"
+version = "0.1.0b1"
+description = "AUTO-MAS MaaNikki 专项适配插件（基于公开自动化契约与纯声明式 UI）"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "半糖咖啡 (CoffeeRong)" }]
+keywords = ["auto-mas-plugin", "auto-mas-id:maanikki_adapter"]
+dependencies = [
+    "auto-mas-core==5.10.0b4",
+]
+
+[project.urls]
+Homepage = "https://github.com/CoffeeRong/auto-mas-maanikki-adapter"
+Repository = "https://github.com/CoffeeRong/auto-mas-maanikki-adapter"
+Issues = "https://github.com/CoffeeRong/auto-mas-maanikki-adapter/issues"
+Changelog = "https://github.com/CoffeeRong/auto-mas-maanikki-adapter/blob/main/CHANGELOG.md"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+maanikki_adapter = [
+    "py.typed",
+    "issue-report.json",
+    "i18n/*.json",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["E402"]
