@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-mas-maanikki-adapter"
-version = "0.1.0b1"
+version = "0.1.0b2"
 description = "AUTO-MAS MaaNikki 专项适配插件（基于公开自动化契约与纯声明式 UI）"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -30,6 +30,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 maanikki_adapter = [
+    "auto_mas_icon.png",
     "py.typed",
     "issue-report.json",
     "i18n/*.json",
