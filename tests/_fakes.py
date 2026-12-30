@@ -9,7 +9,7 @@ import re
 import shutil
 import sys
 import types
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum, StrEnum
@@ -608,6 +608,23 @@ def install_auto_mas_core_stub() -> None:
         exe: str | None = None
         cmdline: list[str] | None = None
 
+    @dataclass
+    class ProcessResult:
+        stdout: str
+        stderr: str
+        returncode: int
+
+    class _StubProcessRunner:
+        @staticmethod
+        async def run_process(
+            program: Path | str,
+            *args: str,
+            cwd: Path | None = None,
+            timeout: float = 60.0,
+            kill_tree_on_cancel: bool = False,
+        ) -> ProcessResult:
+            return ProcessResult(stdout="", stderr="", returncode=0)
+
     class ComboBoxItem(BaseModel):
         label: str
         value: str
@@ -629,10 +646,29 @@ def install_auto_mas_core_stub() -> None:
         logs: str
         data: dict[str, Any] = Field(default_factory=dict)
 
+    def image_reference(image_id: str) -> str:
+        return f"notify-image://{image_id}"
+
+    @dataclass(frozen=True)
+    class NotificationImage:
+        id: str
+        data: bytes | None = None
+        url: str | None = None
+        alt: str = ""
+        mime_type: str = "image/png"
+
+        def __post_init__(self) -> None:
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", self.id) is None:
+                raise ValueError("通知图片资源 ID 格式无效")
+            if self.data is None and not self.url:
+                raise ValueError("通知图片资源必须提供 data 或 url")
+
     @dataclass(frozen=True)
     class NotifyPayload:
         title: str
         text: str
+        html: str | None = None
+        images: tuple[NotificationImage, ...] = ()
 
     @dataclass(frozen=True)
     class TaskResultReport:
@@ -642,9 +678,11 @@ def install_auto_mas_core_stub() -> None:
         uncompleted_count: int
         result: str
         summary_title: str | None = None
+        screenshots: tuple[dict[str, str], ...] = ()
 
         @classmethod
         def from_message(cls, message: Mapping[str, Any]) -> TaskResultReport:
+            raw_shots = message.get("screenshots") or ()
             return cls(
                 start_time=str(message["start_time"]),
                 end_time=str(message["end_time"]),
@@ -656,7 +694,20 @@ def install_auto_mas_core_stub() -> None:
                     if message.get("summary_title") is not None
                     else None
                 ),
+                screenshots=tuple(dict(item) for item in raw_shots),
             )
+
+        def template_context(self) -> dict[str, object]:
+            ctx: dict[str, object] = {
+                "start_time": self.start_time,
+                "end_time": self.end_time,
+                "completed_count": self.completed_count,
+                "uncompleted_count": self.uncompleted_count,
+                "result": self.result,
+            }
+            if self.screenshots:
+                ctx["screenshots"] = list(self.screenshots)
+            return ctx
 
     class _StubLogger:
         def __init__(self, name: str) -> None:
@@ -705,9 +756,15 @@ def install_auto_mas_core_stub() -> None:
             title: str,
             report: TaskResultReport,
             task_info: object | None = None,
+            images: Sequence[NotificationImage] = (),
         ) -> None:
             self.calls.append(
-                {"title": title, "report": report, "task_info": task_info}
+                {
+                    "title": title,
+                    "report": report,
+                    "task_info": task_info,
+                    "images": tuple(images),
+                }
             )
 
     class _StubConfig:
@@ -778,6 +835,7 @@ def install_auto_mas_core_stub() -> None:
             "ConfigGroup": ConfigGroup,
             "ConfigRestorePool": ConfigRestorePool,
             "DeviceHandle": DeviceHandle,
+            "FilePath": Annotated[Path | None, "FilePath"],
             "FolderPath": Annotated[Path | None, "FolderPath"],
             "History": _StubHistory(),
             "LogRecord": LogRecord,
@@ -812,6 +870,8 @@ def install_auto_mas_core_stub() -> None:
         {
             "ProcessInfo": ProcessInfo,
             "ProcessManager": FakeProcessManager,
+            "ProcessResult": ProcessResult,
+            "ProcessRunner": _StubProcessRunner,
             "get_logger": lambda name: _StubLogger(name),
             "sanitize_log_message": lambda text: text,
         }
@@ -820,9 +880,11 @@ def install_auto_mas_core_stub() -> None:
     notify_mod = types.ModuleType("auto_mas_core.notify")
     notify_mod.__dict__.update(
         {
+            "NotificationImage": NotificationImage,
             "Notify": _StubNotify(),
             "NotifyPayload": NotifyPayload,
             "TaskResultReport": TaskResultReport,
+            "image_reference": image_reference,
         }
     )
 

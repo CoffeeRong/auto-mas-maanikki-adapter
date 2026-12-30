@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
 import unittest
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -33,7 +36,7 @@ from maanikki_adapter.contract import (
     RunReport,
     RuntimeLogEntry,
 )
-from maanikki_adapter.session import SessionResult
+from maanikki_adapter.session import HookRunResult, SessionResult
 from maanikki_adapter.tasks import (
     MaaNikkiAutoProxyWorker,
     MaaNikkiExpander,
@@ -49,6 +52,7 @@ def _make_report(
     message: str = "说明",
     highlights: tuple[str, ...] = (),
     failed_tasks: tuple[FailedTask, ...] = (),
+    diagnostics_dir: str | None = None,
 ) -> RunReport:
     return RunReport(
         schema_version=1,
@@ -61,7 +65,7 @@ def _make_report(
         summary_lines=("朝夕心愿 500/500",),
         highlights=highlights,
         failed_tasks=failed_tasks,
-        diagnostics_dir=None,
+        diagnostics_dir=diagnostics_dir,
     )
 
 
@@ -105,8 +109,22 @@ class _FakeNotifier:
             {"payload": payload, "targets": targets, "task_info": task_info}
         )
 
-    async def push_proxy_result(self, *, title: str, report: object, task_info: object | None = None) -> None:
-        self.calls.append({"title": title, "report": report, "task_info": task_info})
+    async def push_proxy_result(
+        self,
+        *,
+        title: str,
+        report: object,
+        task_info: object | None = None,
+        images: Sequence[object] = (),
+    ) -> None:
+        self.calls.append(
+            {
+                "title": title,
+                "report": report,
+                "task_info": task_info,
+                "images": tuple(images),
+            }
+        )
 
 
 class _FakeHistory:
@@ -144,6 +162,12 @@ class TestTasksAndPlugin(unittest.IsolatedAsyncioTestCase):
         mode: TaskMode = TaskMode.AUTO_PROXY,
         partial_policy: PartialFailurePolicy = PartialFailurePolicy.WARN_AND_PASS,
         run_times_limit: int = 2,
+        proxy_times_limit: int = 0,
+        attach_failure_screenshots: bool = True,
+        available_instances: list[str] | None = None,
+        remained_day: int = -1,
+        now_fn=None,
+        hook_runner=None,
         results: list[SessionResult] | None = None,
     ):
         task_item = TaskItem(info={"name": "测试任务", "mode": mode})
@@ -165,11 +189,16 @@ class TestTasksAndPlugin(unittest.IsolatedAsyncioTestCase):
                 install_dir=self.install_dir,
                 partial_failure_policy=partial_policy,
                 run_times_limit=run_times_limit,
+                proxy_times_limit=proxy_times_limit,
+                attach_failure_screenshots=attach_failure_screenshots,
             )
         )
         await script_cfg.activate()
         user_cfg = MaaNikkiUserConfig(
-            info=MaaNikkiUserConfig.Info(instance_name="全套日常", remained_day=-1)
+            info=MaaNikkiUserConfig.Info(
+                instance_name="全套日常",
+                remained_day=remained_day,
+            )
         )
         await user_cfg.activate()
         queue = list(results or [])
@@ -180,6 +209,10 @@ class TestTasksAndPlugin(unittest.IsolatedAsyncioTestCase):
             sessions.append(sess)
             return sess
 
+        instances_json = json.dumps(
+            available_instances if available_instances is not None else ["全套日常", "周本"],
+            ensure_ascii=False,
+        ).encode("utf-8")
         history = _FakeHistory()
         notifier = _FakeNotifier()
         clock = FakeClock()
@@ -190,10 +223,15 @@ class TestTasksAndPlugin(unittest.IsolatedAsyncioTestCase):
             session_factory=session_factory,
             history_writer=history,
             notifier=notifier,
-            now_fn=lambda: FIXED_END,
+            now_fn=now_fn or (lambda: FIXED_END),
             clock=clock,
             sleep=clock.sleep,
             temp_root=self.root / "temp",
+            process_manager_factory=lambda: FakeProcessManager(
+                stdout=instances_json,
+                returncode=0,
+            ),
+            hook_runner=hook_runner,
         )
         return expander, user_item, user_cfg, history, notifier, sessions
 
@@ -462,10 +500,246 @@ class TestTasksAndPlugin(unittest.IsolatedAsyncioTestCase):
         issue_report = json.loads((pkg_root / "issue-report.json").read_text(encoding="utf-8"))
         self.assertEqual(issue_report["version"], 1)
         self.assertEqual(issue_report["reports"][0]["configType"], "MaaNikkiConfig")
+        locale_keys: dict[str, set[str]] = {}
         for locale in ("zh-CN", "en-US", "ja-JP"):
             data = json.loads((pkg_root / "i18n" / f"{locale}.json").read_text(encoding="utf-8"))
+            locale_keys[locale] = set(data)
             self.assertIn("plugins.maanikki_adapter.user.config.info.remained_day.unit", data)
             self.assertIn("plugins.maanikki_adapter.user.config.info.remained_day.valueLabels.-1", data)
+            self.assertIn("plugins.maanikki_adapter.script.config.info.proxy_times_limit.label", data)
+            self.assertIn("plugins.maanikki_adapter.script.config.info.attach_failure_screenshots.label", data)
+            self.assertIn("plugins.maanikki_adapter.user.config.info.script_before_task.label", data)
+            self.assertIn("plugins.maanikki_adapter.user.config.info.script_after_task.label", data)
+        self.assertEqual(locale_keys["zh-CN"], locale_keys["en-US"])
+        self.assertEqual(locale_keys["zh-CN"], locale_keys["ja-JP"])
+
+    async def test_remained_day_decrement_and_daily_proxy_limit_rollover(self) -> None:
+        cst = timezone(timedelta(hours=8))
+        current = [datetime(2026, 12, 26, 10, 0, 0, tzinfo=cst)]
+        ok = self._make_result(_make_report(outcome=RunOutcome.SUCCEEDED, exit_code=0))
+        expander, user_item, user_cfg, _h, _n, _s = await self._build_fixture(
+            proxy_times_limit=2,
+            remained_day=3,
+            now_fn=lambda: current[0],
+            results=[ok, ok, ok],
+        )
+        self.assertIsNone(await expander.check())
+        self.assertTrue(expander.can_run_user(user_cfg))
+
+        # 当日第 1 次成功：remained_day 3 -> 2，proxy_times = 1
+        w1 = expander.build_worker(user_item, user_cfg, device=None)
+        await w1.main_logic()
+        await w1.finish()
+        self.assertEqual(user_cfg.info.remained_day, 2)
+        self.assertEqual(user_cfg.info.proxy_times, 1)
+        self.assertEqual(user_cfg.info.last_proxy_date, "2026-12-26")
+        self.assertTrue(expander.can_run_user(user_cfg))
+
+        # 当日第 2 次成功：proxy_times = 2，不重复扣减 remained_day
+        w2 = expander.build_worker(user_item, user_cfg, device=None)
+        await w2.main_logic()
+        await w2.finish()
+        self.assertEqual(user_cfg.info.remained_day, 2)
+        self.assertEqual(user_cfg.info.proxy_times, 2)
+        self.assertFalse(expander.can_run_user(user_cfg))
+
+        # 跨东四区换日（次日 04:00 CST）后重新准入并扣减 remained_day 2 -> 1
+        current[0] = datetime(2026, 12, 27, 4, 0, 0, tzinfo=cst)
+        self.assertTrue(expander.can_run_user(user_cfg))
+        w3 = expander.build_worker(user_item, user_cfg, device=None)
+        await w3.main_logic()
+        await w3.finish()
+        self.assertEqual(user_cfg.info.remained_day, 1)
+        self.assertEqual(user_cfg.info.proxy_times, 1)
+        self.assertEqual(user_cfg.info.last_proxy_date, "2026-12-27")
+
+    async def test_failure_diagnostic_screenshots_attached_and_gated(self) -> None:
+        diag = self.install_dir / "debug" / "on_error"
+        diag.mkdir(parents=True)
+        shot = diag / "error.png"
+        shot.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        os.utime(shot, (2000, 2000))
+
+        fail_report = _make_report(
+            outcome=RunOutcome.FAILED,
+            exit_code=1,
+            message="卡住",
+            diagnostics_dir="debug/on_error",
+        )
+        expander, user_item, user_cfg, _h, notifier, _s = await self._build_fixture(
+            run_times_limit=1,
+            attach_failure_screenshots=True,
+            results=[self._make_result(fail_report), self._make_result(fail_report)],
+        )
+        user_cfg.notify.enabled = True
+        self.assertIsNone(await expander.check())
+        await expander.prepare()
+        worker = expander.build_worker(user_item, user_cfg, device=None)
+        await worker.main_logic()
+        await worker.finish()
+        await expander.finish()
+
+        self.assertEqual(len(notifier.calls[0]["images"]), 1)
+        self.assertEqual(
+            len(notifier.calls[0]["report"].template_context().get("screenshots", ())),
+            1,
+        )
+        self.assertEqual(len(notifier.user_calls[0]["payload"].images), 1)
+        self.assertIn("notify-image://", notifier.user_calls[0]["payload"].html)
+
+        # 关闭开关后不附带任何截图
+        exp_off, u_off, c_off, _h2, n_off, _s2 = await self._build_fixture(
+            run_times_limit=1,
+            attach_failure_screenshots=False,
+            results=[self._make_result(fail_report), self._make_result(fail_report)],
+        )
+        c_off.notify.enabled = True
+        await exp_off.check()
+        await exp_off.prepare()
+        w_off = exp_off.build_worker(u_off, c_off, device=None)
+        await w_off.main_logic()
+        await w_off.finish()
+        await exp_off.finish()
+        self.assertEqual(len(n_off.calls[0]["images"]), 0)
+        self.assertEqual(len(n_off.user_calls[0]["payload"].images), 0)
+
+        # PARTIAL（退出码 2）带 diagnostics_dir 时同样附带截图
+        partial_report = _make_report(
+            outcome=RunOutcome.PARTIAL,
+            exit_code=2,
+            message="部分完成",
+            diagnostics_dir="debug/on_error",
+        )
+        exp_p, u_p, c_p, _hp, n_p, _sp = await self._build_fixture(
+            partial_policy=PartialFailurePolicy.WARN_AND_PASS,
+            attach_failure_screenshots=True,
+            results=[self._make_result(partial_report)],
+        )
+        c_p.notify.enabled = True
+        await exp_p.check()
+        await exp_p.prepare()
+        w_p = exp_p.build_worker(u_p, c_p, device=None)
+        await w_p.main_logic()
+        await w_p.finish()
+        await exp_p.finish()
+        self.assertEqual(len(n_p.calls[0]["images"]), 1)
+        self.assertEqual(len(n_p.user_calls[0]["payload"].images), 1)
+
+        # 首次失败但重试成功后不得附带过期诊断截图
+        exp_rec, u_rec, c_rec, _h3, n_rec, _s3 = await self._build_fixture(
+            run_times_limit=2,
+            attach_failure_screenshots=True,
+            results=[
+                self._make_result(fail_report),
+                self._make_result(_make_report(outcome=RunOutcome.SUCCEEDED, exit_code=0)),
+            ],
+        )
+        await exp_rec.check()
+        await exp_rec.prepare()
+        w_rec = exp_rec.build_worker(u_rec, c_rec, device=None)
+        await w_rec.main_logic()
+        await w_rec.finish()
+        await exp_rec.finish()
+        self.assertEqual(len(n_rec.calls[0]["images"]), 0)
+
+    async def test_contract_precheck_legacy_cli_and_unknown_instance(self) -> None:
+        exp_old, _u, _c, *_ = await self._build_fixture()
+        exp_old._process_factory = lambda: FakeProcessManager(
+            stderr=b"unknown option: --list-instances",
+            returncode=2,
+        )
+        err = await exp_old.check()
+        self.assertIsNotNone(err)
+        self.assertIn("升级", err or "")
+        self.assertIn("--list-instances", err or "")
+
+        exp_missing, u2, c2, *_ = await self._build_fixture(
+            available_instances=["仅有的实例"],
+        )
+        self.assertIsNone(await exp_missing.check())
+        worker = exp_missing.build_worker(u2, c2, device=None)
+        check_err = await worker.check()
+        self.assertIsNotNone(check_err)
+        self.assertIn("仅有的实例", check_err or "")
+
+    async def test_before_and_after_hooks_log_output_and_run_on_cancel(self) -> None:
+        before_path = self.root / "before.py"
+        after_path = self.root / "after.py"
+        before_path.write_text("print('before')\n", encoding="utf-8")
+        after_path.write_text("print('after')\n", encoding="utf-8")
+        events: list[str] = []
+
+        async def fake_hook_runner(*, script_path: Path, label: str, **_kwargs) -> HookRunResult:
+            events.append(f"{label}:{script_path.name}")
+            if label == "任务前脚本":
+                return HookRunResult(
+                    status="failed",
+                    returncode=1,
+                    stdout="pre-out",
+                    stderr="pre-err",
+                    elapsed_seconds=0.5,
+                    message="任务前脚本执行失败（返回码 1，用时 0.5s）",
+                )
+            return HookRunResult(
+                status="success",
+                returncode=0,
+                stdout="post-out",
+                stderr="",
+                elapsed_seconds=0.3,
+                message="任务后脚本执行成功（返回码 0，用时 0.3s）",
+            )
+
+        expander, user_item, user_cfg, history, _n, _s = await self._build_fixture(
+            hook_runner=fake_hook_runner,
+            results=[self._make_result(_make_report(outcome=RunOutcome.SUCCEEDED, exit_code=0))],
+        )
+        user_cfg.info.if_script_before_task = True
+        user_cfg.info.script_before_task = before_path
+        user_cfg.info.if_script_after_task = True
+        user_cfg.info.script_after_task = after_path
+        await user_cfg.commit()
+        self.assertIsNone(await expander.check())
+        worker = expander.build_worker(user_item, user_cfg, device=None)
+        await worker.main_logic()
+        await worker.finish()
+
+        self.assertEqual(events, ["任务前脚本:before.py", "任务后脚本:after.py"])
+        self.assertEqual(user_item.info.status, "完成")
+        self.assertIn("pre-out", history.records[0].logs)
+        self.assertIn("[stderr] pre-err", history.records[0].logs)
+        self.assertIn("post-out", history.records[0].logs)
+
+        # 任务中途取消时仍保证后置脚本收尾执行一次
+        events.clear()
+        exp_c, u_c, c_c, h_c, _n_c, _s_c = await self._build_fixture(
+            hook_runner=fake_hook_runner,
+        )
+        c_c.info.if_script_before_task = True
+        c_c.info.script_before_task = None
+        c_c.info.if_script_after_task = True
+        c_c.info.script_after_task = after_path
+        await c_c.commit()
+
+        class _CancelRun:
+            async def run(self) -> SessionResult:
+                raise asyncio.CancelledError
+
+            async def stop(self, *, reason: str = "") -> bool:
+                return True
+
+            async def close(self) -> None:
+                return None
+
+        exp_c._session_factory = lambda _cfg, _logs: _CancelRun()
+        await exp_c.check()
+        w_c = exp_c.build_worker(u_c, c_c, device=None)
+        with self.assertRaises(asyncio.CancelledError):
+            await w_c.main_logic()
+        w_c.cancelled = True
+        await w_c.finish()
+        self.assertEqual(events, ["任务后脚本:after.py"])
+        self.assertIn("未配置脚本路径", h_c.records[0].logs)
+        self.assertIn("post-out", h_c.records[0].logs)
 
 
 if __name__ == "__main__":

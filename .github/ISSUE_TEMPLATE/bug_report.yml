@@ -1,0 +1,63 @@
+name: 问题反馈（Bug Report）
+description: 反馈 auto-mas-maanikki-adapter 的运行异常、配置问题或兼容性问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请尽量填写以下信息，并确保日志已脱敏（**请勿贴出** `stop_token`、账号密码或个人隐私路径）。
+
+  - type: input
+    id: automas_version
+    attributes:
+      label: AUTO-MAS 版本与安装方式
+      placeholder: 例如：v5.10.0-beta.4（插件市场正式版 / 本地验证版）
+    validations:
+      required: true
+
+  - type: input
+    id: plugin_version
+    attributes:
+      label: 插件版本
+      placeholder: 例如：0.1.0b4
+    validations:
+      required: true
+
+  - type: input
+    id: maanikki_version
+    attributes:
+      label: MaaNikki 版本
+      placeholder: 例如：vX.Y.Z
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤与期望/实际表现
+      placeholder: |
+        1. ...
+        2. ...
+        期望结果：...
+        实际结果：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: config_summary
+    attributes:
+      label: 托管与账号配置摘要
+      placeholder: |
+        - 重试次数 / 部分失败策略 / 每日代理次数上限
+        - 是否开启「通知附带失败诊断截图」
+        - 是否启用任务前/后自定义脚本（及脚本后缀）
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏后的阶段日志 / 报错提示
+      render: text
+    validations:
+      required: false

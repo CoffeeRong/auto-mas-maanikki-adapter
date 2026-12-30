@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import shutil
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from html import escape
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID, uuid4
@@ -28,21 +29,32 @@ from auto_mas_core import (
     UserExpander,
 )
 from auto_mas_core.host.models_schema import HistoryStatus, HistoryWrite
-from auto_mas_core.notify import Notify, NotifyPayload, TaskResultReport
+from auto_mas_core.notify import (
+    NotificationImage,
+    Notify,
+    NotifyPayload,
+    TaskResultReport,
+    image_reference,
+)
 from auto_mas_core.utils import ProcessManager, get_logger
 
 from .config import MaaNikkiConfig, MaaNikkiUserConfig
 from .contract import (
     HIGHLIGHT_LABELS,
     LOGGER_NAME,
+    MAX_NOTIFICATION_IMAGES,
     ContractError,
     PartialFailurePolicy,
     RunOutcome,
     RunReport,
     RuntimeLogEntry,
+    effective_daily_proxy_times,
+    game_day_string,
 )
 from .session import (
     ClockFn,
+    HookProcessRunner,
+    HookRunResult,
     LogCallback,
     MaaNikkiSession,
     ProcessManagerFactory,
@@ -50,7 +62,11 @@ from .session import (
     SessionError,
     SessionResult,
     SleepFn,
+    check_installation_hints,
+    collect_diagnostic_images,
     launch_gui,
+    list_instances,
+    run_hook_script,
     validate_installation,
 )
 
@@ -86,6 +102,7 @@ class _Notifier(Protocol):
         title: str,
         report: TaskResultReport,
         task_info: object | None = None,
+        images: Sequence[NotificationImage] = (),
     ) -> object: ...
 
 
@@ -104,6 +121,35 @@ def _normalize_cancel_summary(message: str) -> str:
 SessionFactory = Callable[[SessionConfig, LogCallback], _SessionRunner]
 NowFn = Callable[[], datetime]
 GuiLauncher = Callable[..., Awaitable[ProcessManager]]
+HookRunnerFn = Callable[..., Awaitable[HookRunResult]]
+ScreenshotItem = tuple[str, NotificationImage]
+
+
+def _build_user_notification_html(
+    body_lines: Sequence[str],
+    *,
+    screenshots: Sequence[ScreenshotItem],
+) -> str | None:
+    if not screenshots:
+        return None
+    body_html = "".join(f"<p>{escape(line)}</p>" for line in body_lines)
+    shots_html = "".join(
+        f'<p>{escape(label)}</p>'
+        f'<img src="{image_reference(image.id)}" alt="{escape(label)}" '
+        f'style="max-width: 100%; border: 1px solid #ddd; border-radius: 8px;">'
+        for label, image in screenshots
+    )
+    return f"{body_html}<p><strong>失败诊断截图</strong></p>{shots_html}"
+
+
+def _format_hook_output_lines(result: HookRunResult) -> list[str]:
+    lines: list[str] = []
+    if result.stdout.strip():
+        lines.extend(f"{line}\n" for line in result.stdout.splitlines())
+    if result.stderr.strip():
+        lines.extend(f"[stderr] {line}\n" for line in result.stderr.splitlines())
+    lines.append(f"{result.message}\n")
+    return lines
 
 
 @dataclass(frozen=True)
@@ -313,6 +359,9 @@ class MaaNikkiExpander(UserExpander[MaaNikkiConfig]):
         temp_root: Path | None = None,
         gui_launcher: GuiLauncher | None = None,
         process_manager_factory: ProcessManagerFactory | None = None,
+        hook_runner: HookRunnerFn | None = None,
+        hook_process_runner: HookProcessRunner | None = None,
+        verify_contract: bool = True,
     ) -> None:
         """绑定托管节点、配置与可选测试替身依赖，显式初始化全部属性。"""
         super().__init__(script, config, device=device)
@@ -324,13 +373,18 @@ class MaaNikkiExpander(UserExpander[MaaNikkiConfig]):
         self._temp_root: Path | None = temp_root
         self._gui_launcher: GuiLauncher = gui_launcher or launch_gui
         self._process_factory: ProcessManagerFactory | None = process_manager_factory
+        self._hook_runner: HookRunnerFn | None = hook_runner
+        self._hook_process_runner: HookProcessRunner | None = hook_process_runner
+        self._verify_contract: bool = verify_contract
         self._session_factory: SessionFactory = (
             session_factory or self._build_default_session
         )
         self._exe_path: Path | None = None
+        self._available_instances: tuple[str, ...] | None = None
         self._started_at: datetime | None = None
         self._user_summaries: dict[UUID, str] = {}
         self._user_details: dict[UUID, tuple[str, ...]] = {}
+        self._user_screenshots: dict[UUID, tuple[ScreenshotItem, ...]] = {}
 
     def _build_default_session(
         self, config: SessionConfig, on_logs: LogCallback
@@ -348,28 +402,55 @@ class MaaNikkiExpander(UserExpander[MaaNikkiConfig]):
         """返回 ``check()`` 已校验的 MaaNikki 可执行文件路径。"""
         return self._exe_path
 
+    @property
+    def available_instances(self) -> tuple[str, ...] | None:
+        """返回 ``check()`` 通过 ``--list-instances`` 探测到的实例列表。"""
+        return self._available_instances
+
     def record_user_summary(
         self,
         user_uid: UUID,
         *,
         summary: str,
         details: tuple[str, ...] = (),
+        screenshots: tuple[ScreenshotItem, ...] = (),
     ) -> None:
-        """记录单个账号的结算摘要与结构化要点，供托管报告汇总。"""
+        """记录单个账号的结算摘要、要点与诊断截图，供托管报告汇总。"""
         self._user_summaries[user_uid] = summary
         if details:
             self._user_details[user_uid] = details
+        if screenshots:
+            self._user_screenshots[user_uid] = screenshots
 
     def can_run_user(self, entry: UserEntry) -> bool:
-        """自动代理模式下同时核对启用开关与 ``remained_day != 0``（-1 为无限）。"""
+        """自动代理模式下校验启用状态、``remained_day != 0`` 与每日代理次数上限。"""
         if self.task_info.info.mode != TaskMode.AUTO_PROXY:
             return True
         if isinstance(entry, MaaNikkiUserConfig):
-            return entry.info.enabled and entry.info.remained_day != 0
+            if not entry.info.enabled:
+                return False
+            if entry.info.remained_day == 0:
+                logger.info(f"账号「{entry.info.name}」剩余天数为 0，跳过自动代理")
+                return False
+            limit = self.script_config.info.proxy_times_limit
+            if limit > 0:
+                today = game_day_string(self._now_fn())
+                used = effective_daily_proxy_times(
+                    last_proxy_date=entry.info.last_proxy_date,
+                    proxy_times=entry.info.proxy_times,
+                    current_date=today,
+                )
+                if used >= limit:
+                    logger.info(
+                        f"账号「{entry.info.name}」今日代理次数已达上限"
+                        f"（{used}/{limit}），跳过自动代理"
+                    )
+                    return False
+            return True
         return super().can_run_user(entry)
 
     async def check(self) -> str | ScriptSkip | None:
-        """校验托管级安装目录与可执行文件完整性。"""
+        """校验安装目录、目录标识提示与 MaaNikki 公开 CLI 契约。"""
         try:
             self._exe_path = validate_installation(
                 install_dir=self.script_config.info.install_dir,
@@ -377,6 +458,16 @@ class MaaNikkiExpander(UserExpander[MaaNikkiConfig]):
             )
         except SessionError as exc:
             return str(exc)
+        for hint in check_installation_hints(install_dir=self._exe_path.parent):
+            logger.warning(hint)
+        if self.task_info.info.mode == TaskMode.AUTO_PROXY and self._verify_contract:
+            try:
+                self._available_instances = await list_instances(
+                    exe_path=self._exe_path,
+                    process_manager_factory=self._process_factory,
+                )
+            except SessionError as exc:
+                return str(exc)
         return None
 
     async def prepare(self) -> None:
@@ -427,27 +518,49 @@ class MaaNikkiExpander(UserExpander[MaaNikkiConfig]):
             )
             await self.script_info.commit()
 
+        report_shots = self._collect_report_screenshots(users)
+        report_payload: dict[str, object] = {
+            "title": "自动代理任务报告",
+            "script_name": script_name,
+            "start_time": started_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "end_time": finished_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "completed_count": completed,
+            "uncompleted_count": uncompleted,
+            "result": result_text,
+        }
+        if report_shots:
+            report_payload["screenshots"] = [
+                {"image_ref": image_reference(img.id), "label": label}
+                for label, img in report_shots
+            ]
         title = f"{finished_at:%m-%d} | {script_name}的自动代理任务报告"
-        report = TaskResultReport.from_message(
-            {
-                "title": "自动代理任务报告",
-                "script_name": script_name,
-                "start_time": started_at.strftime("%Y-%m-%d %H:%M:%S"),
-                "end_time": finished_at.strftime("%Y-%m-%d %H:%M:%S"),
-                "completed_count": completed,
-                "uncompleted_count": uncompleted,
-                "result": result_text,
-            }
-        )
+        report = TaskResultReport.from_message(report_payload)  # type: ignore[arg-type]
         notifier = self._notifier or Notify
         try:
             await notifier.push_proxy_result(
                 title=title,
                 report=report,
                 task_info=self.task_info,
+                images=tuple(img for _, img in report_shots),
             )
         except Exception as exc:
             logger.warning(f"推送 MaaNikki 通知失败: {exc}")
+
+    def _collect_report_screenshots(
+        self, users: Sequence[TaskUserItem]
+    ) -> tuple[ScreenshotItem, ...]:
+        collected: list[ScreenshotItem] = []
+        seen_ids: set[str] = set()
+        for user in users:
+            user_name = user.info.name or str(user.uid)
+            for label, image in self._user_screenshots.get(user.uid, ()):
+                if image.id in seen_ids:
+                    continue
+                seen_ids.add(image.id)
+                collected.append((f"{user_name} · {label}", image))
+                if len(collected) >= MAX_NOTIFICATION_IMAGES:
+                    return tuple(collected)
+        return tuple(collected)
 
     def build_worker(
         self,
@@ -468,7 +581,10 @@ class MaaNikkiExpander(UserExpander[MaaNikkiConfig]):
                 history_writer=self._history_writer,
                 notifier=self._notifier,
                 now_fn=self._now_fn,
+                clock=self._clock,
                 temp_root=self._temp_root,
+                hook_runner=self._hook_runner,
+                hook_process_runner=self._hook_process_runner,
             )
         if mode is TaskMode.SCRIPT_CONFIG:
             return MaaNikkiScriptConfigWorker(
@@ -509,7 +625,10 @@ class MaaNikkiAutoProxyWorker(AutoProxyWorker):
         history_writer: _HistoryWriter | None = None,
         notifier: _Notifier | None = None,
         now_fn: NowFn | None = None,
+        clock: ClockFn | None = None,
         temp_root: Path | None = None,
+        hook_runner: HookRunnerFn | None = None,
+        hook_process_runner: HookProcessRunner | None = None,
     ) -> None:
         """显式初始化会话状态与依赖引用，避免动态属性。"""
         super().__init__(expander, user, config, device=device)
@@ -520,7 +639,10 @@ class MaaNikkiAutoProxyWorker(AutoProxyWorker):
         self._history_writer: _HistoryWriter | None = history_writer
         self._notifier: _Notifier | None = notifier
         self._now_fn: NowFn = now_fn or _default_now
+        self._clock: ClockFn | None = clock
         self._temp_root: Path | None = temp_root
+        self._hook_runner: HookRunnerFn = hook_runner or run_hook_script
+        self._hook_process_runner: HookProcessRunner | None = hook_process_runner
         self._active_session: _SessionRunner | None = None
         self._current_phase: LogRecord | None = None
         self._current_report_path: Path | None = None
@@ -529,21 +651,29 @@ class MaaNikkiAutoProxyWorker(AutoProxyWorker):
         self._final_status: str = "异常"
         self._final_summary: str = ""
         self._final_details: tuple[str, ...] = ()
+        self._final_screenshots: tuple[ScreenshotItem, ...] = ()
         self._collected_lines: list[str] = []
+        self._before_hook_started: bool = False
+        self._after_hook_ran: bool = False
         self._settled: bool = False
 
     async def check(self) -> str | None:
-        """核对账号配置存在且已绑定实例名称。"""
+        """核对账号配置、实例绑定及探测到的可用实例列表。"""
         if not isinstance(self.user_config, MaaNikkiUserConfig):
             return "账号配置类型不是 MaaNikkiUserConfig"
-        if not self.user_config.info.instance_name.strip():
+        instance_name = self.user_config.info.instance_name.strip()
+        if not instance_name:
             return "未选择 MaaNikki 实例名称，请先在账号配置中绑定实例"
         if self._maa_expander.exe_path is None:
             return "MaaNikki 安装路径尚未校验"
+        available = self._maa_expander.available_instances
+        if available is not None and instance_name not in available:
+            hint = "、".join(available) if available else "（空）"
+            return f"MaaNikki 中未找到实例「{instance_name}」，当前可用实例：{hint}"
         return None
 
     async def main_logic(self) -> None:
-        """按重试矩阵驱动 MaaNikki 运行会话并完成结果结算。"""
+        """按重试矩阵驱动 MaaNikki 运行会话，串联前置/后置脚本与结果结算。"""
         assert isinstance(self.user_config, MaaNikkiUserConfig)
         exe_path = self._maa_expander.exe_path
         assert exe_path is not None
@@ -551,11 +681,19 @@ class MaaNikkiAutoProxyWorker(AutoProxyWorker):
         instance_name = self.user_config.info.instance_name.strip()
         self._started_at = self._now_fn()
 
+        self._before_hook_started = True
+        if self.user_config.info.if_script_before_task:
+            await self._execute_hook(
+                phase="任务前脚本",
+                script_path=self.user_config.info.script_before_task,
+            )
+
         retries_remaining = script_info.run_times_limit
         restarts_used = 0
         partial_retries_used = 0
         last_failed_signature: str | None = None
         attempt = 0
+        final_report: RunReport | None = None
 
         while True:
             attempt += 1
@@ -631,6 +769,7 @@ class MaaNikkiAutoProxyWorker(AutoProxyWorker):
             if not decision.should_retry:
                 self._final_status = decision.final_status or "异常"
                 self._final_summary = decision.summary
+                final_report = result.report
                 self._final_details = (
                     result.report.to_notification_details()
                     if result.report is not None
@@ -640,13 +779,19 @@ class MaaNikkiAutoProxyWorker(AutoProxyWorker):
 
             logger.info(f"准备重试 MaaNikki 实例「{instance_name}」: {decision.summary}")
 
+        self._final_screenshots = await self._load_failure_screenshots(
+            report=final_report,
+            install_dir=exe_path.parent,
+            enabled=script_info.attach_failure_screenshots,
+        )
+        await self._run_after_hook_once()
         await self._commit_user_result()
         await self._write_history()
         await self._push_user_notification()
         self._settled = True
 
     async def finish(self) -> None:
-        """在取消保护窗口内收尾活跃会话、补全取消/异常结算并清理临时契约目录。"""
+        """在取消保护窗口内收尾活跃会话、成对运行后置脚本、补全结算并清理临时目录。"""
         session = self._active_session
         self._active_session = None
         if session is not None:
@@ -659,6 +804,7 @@ class MaaNikkiAutoProxyWorker(AutoProxyWorker):
             except Exception as exc:
                 logger.warning(f"收尾关闭 MaaNikki 会话失败: {exc}")
 
+        await self._run_after_hook_once()
         if not self._settled:
             await self._settle_interrupted_run()
 
@@ -670,6 +816,111 @@ class MaaNikkiAutoProxyWorker(AutoProxyWorker):
             except OSError as exc:
                 logger.warning(f"清理运行临时目录失败 {run_dir}: {exc}")
         self._run_dirs.clear()
+
+    async def _run_after_hook_once(self) -> None:
+        if not self._before_hook_started or self._after_hook_ran:
+            return
+        self._after_hook_ran = True
+        if not isinstance(self.user_config, MaaNikkiUserConfig):
+            return
+        if not self.user_config.info.if_script_after_task:
+            return
+        await self._execute_hook(
+            phase="任务后脚本",
+            script_path=self.user_config.info.script_after_task,
+        )
+
+    async def _execute_hook(self, *, phase: str, script_path: Path | None) -> None:
+        started_at = self._now_fn()
+        if script_path is None:
+            warning = f"{phase}已开启但未配置脚本路径，跳过执行\n"
+            self._collected_lines.append(warning)
+            await _append_phase_log(
+                self.user_info,
+                phase=phase,
+                status="跳过（未配置路径）",
+                lines=[warning],
+                started_at=started_at,
+            )
+            logger.warning(warning.strip())
+            return
+
+        phase_record = await _append_phase_log(
+            self.user_info,
+            phase=phase,
+            status="运行中",
+            lines=[f"开始执行{phase}: {script_path}\n"],
+            started_at=started_at,
+        )
+        self._collected_lines.append(f"开始执行{phase}: {script_path}\n")
+        try:
+            hook_result = await self._hook_runner(
+                script_path=Path(script_path),
+                label=phase,
+                clock=self._clock,
+                process_runner=self._hook_process_runner,
+            )
+        except asyncio.CancelledError:
+            cancel_line = f"{phase}已取消\n"
+            self._collected_lines.append(cancel_line)
+            try:
+                await phase_record.append_content(cancel_line)
+                await phase_record.set_state(status="已取消")
+            except Exception as log_exc:
+                logger.warning(f"更新{phase}取消日志失败: {log_exc}")
+            raise
+        except Exception as exc:
+            err_line = f"{phase}执行异常: {exc}\n"
+            self._collected_lines.append(err_line)
+            try:
+                await phase_record.append_content(err_line)
+                await phase_record.set_state(status=f"执行异常：{exc}")
+            except Exception as log_exc:
+                logger.warning(f"更新{phase}异常日志失败: {log_exc}")
+            logger.warning(err_line.strip())
+            return
+
+        lines = _format_hook_output_lines(hook_result)
+        self._collected_lines.extend(lines)
+        await phase_record.append_content(*lines)
+        await phase_record.set_state(status=hook_result.message)
+        if hook_result.status != "success":
+            logger.warning(hook_result.message)
+
+    async def _load_failure_screenshots(
+        self,
+        *,
+        report: RunReport | None,
+        install_dir: Path,
+        enabled: bool,
+    ) -> tuple[ScreenshotItem, ...]:
+        if not enabled or report is None or not report.diagnostics_dir:
+            return ()
+        if report.outcome not in (RunOutcome.FAILED, RunOutcome.PARTIAL):
+            return ()
+        prefix = f"mn-{self.user_info.uid.hex[:8]}"
+        try:
+            raw_images = await asyncio.to_thread(
+                collect_diagnostic_images,
+                diagnostics_dir=report.diagnostics_dir,
+                install_dir=install_dir,
+                image_id_prefix=prefix,
+            )
+        except Exception as exc:
+            logger.warning(f"采集失败诊断截图时发生异常，跳过附带: {exc}")
+            return ()
+        return tuple(
+            (
+                item.label,
+                NotificationImage(
+                    id=item.image_id,
+                    data=item.data,
+                    alt=item.label,
+                    mime_type=item.mime_type,
+                ),
+            )
+            for item in raw_images
+        )
 
     async def _settle_interrupted_run(self) -> None:
         cancelled = bool(self.cancelled) or self.task_info.info.status == "cancelled"
@@ -735,6 +986,17 @@ class MaaNikkiAutoProxyWorker(AutoProxyWorker):
 
     async def _commit_user_result(self) -> None:
         assert isinstance(self.user_config, MaaNikkiUserConfig)
+        if self._final_status == "完成":
+            today = game_day_string(self._now_fn())
+            used = effective_daily_proxy_times(
+                last_proxy_date=self.user_config.info.last_proxy_date,
+                proxy_times=self.user_config.info.proxy_times,
+                current_date=today,
+            )
+            if used == 0 and self.user_config.info.remained_day > 0:
+                self.user_config.info.remained_day -= 1
+            self.user_config.info.last_proxy_date = today
+            self.user_config.info.proxy_times = used + 1
         self.user_config.info.proxy_status = self._final_status
         self.user_config.info.last_result = self._final_summary
         await self.user_config.commit()
@@ -745,6 +1007,7 @@ class MaaNikkiAutoProxyWorker(AutoProxyWorker):
             self.user_info.uid,
             summary=self._final_summary,
             details=self._final_details,
+            screenshots=self._final_screenshots,
         )
 
     async def _push_user_notification(self) -> None:
@@ -767,9 +1030,15 @@ class MaaNikkiAutoProxyWorker(AutoProxyWorker):
             f"执行结果: {result_line}",
             *self._final_details,
         ]
+        html_body = _build_user_notification_html(
+            body_lines,
+            screenshots=self._final_screenshots,
+        )
         payload = NotifyPayload(
             title=f"{finished_at:%m-%d} | {user_name}的 MaaNikki 运行结果",
             text="\n".join(body_lines),
+            html=html_body,
+            images=tuple(img for _, img in self._final_screenshots),
         )
         notifier = self._notifier or Notify
         try:

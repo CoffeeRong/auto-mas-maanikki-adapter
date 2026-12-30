@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import string
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, cast
@@ -19,6 +20,34 @@ DEFAULT_EXE_NAME = "MaaNikki.exe"
 LOGGER_NAME = "MaaNikki 自动代理"
 UNSET_VALUE = "-"
 HIGHLIGHT_GIANT_METEOR = "giant_meteor_found"
+GAME_DAY_TZ = timezone(timedelta(hours=4))
+MAX_NOTIFICATION_IMAGES = 4
+MAX_NOTIFICATION_IMAGE_BYTES = 2 * 1024 * 1024
+NOTIFICATION_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+IMAGE_MIME_BY_SUFFIX: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+_UNSUPPORTED_CLI_PATTERNS = (
+    "unrecognized arguments",
+    "unrecognized option",
+    "unknown option",
+    "unknown flag",
+    "unknown argument",
+    "no such option",
+    "unexpected argument",
+    "invalid option",
+    "unsupported option",
+    "unsupported flag",
+    "不支持的参数",
+    "未知参数",
+    "无法识别的参数",
+    "未识别的选项",
+)
+_IMAGE_ID_INVALID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 CONTROL_HEADER_STOP_TOKEN = "X-Stop-Token"
 STOP_AND_QUIT_PATH = "/api/system/stop-and-quit"
@@ -558,3 +587,61 @@ def build_autostart_args(
 def build_list_instances_args() -> tuple[str, ...]:
     """构造 MaaNikki 实例枚举 CLI 参数。"""
     return ("--list-instances",)
+
+
+def game_day_string(moment: datetime) -> str:
+    """按东四区游戏日返回 ``YYYY-MM-DD`` 字符串（与 AUTO-MAS ``UTC4`` 口径一致）。"""
+    return moment.astimezone(GAME_DAY_TZ).date().isoformat()
+
+
+def validate_iso_date_or_empty(value: str) -> str:
+    """校验日期字符串为空或合法 ISO ``YYYY-MM-DD`` 格式。"""
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"上次代理日期格式必须为 YYYY-MM-DD: {value!r}") from exc
+    return parsed.isoformat()
+
+
+def effective_daily_proxy_times(
+    *,
+    last_proxy_date: str,
+    proxy_times: int,
+    current_date: str,
+) -> int:
+    """返回指定游戏日下实际已计入的代理次数；跨日自动归零。"""
+    if last_proxy_date.strip() != current_date.strip():
+        return 0
+    return max(0, proxy_times)
+
+
+def detect_unsupported_cli_flag(text: str, *, flag: str) -> bool:
+    """识别旧版 MaaNikki 对公开 CLI 参数报出的不支持/未知参数输出。"""
+    lowered = text.lower()
+    if not lowered.strip():
+        return False
+    has_pattern = any(pattern in lowered for pattern in _UNSUPPORTED_CLI_PATTERNS)
+    if not has_pattern:
+        return False
+    return flag.lower() in lowered or "option" in lowered or "argument" in lowered or "参数" in lowered or "选项" in lowered
+
+
+def format_upgrade_hint(*, flag: str, detail: str = "") -> str:
+    """生成清晰的 MaaNikki 公开契约升级引导文案。"""
+    base = (
+        f"当前 MaaNikki 版本不支持或未正确实现公开自动化参数 {flag}，"
+        "请升级至最新版 MaaNikki"
+    )
+    cleaned = detail.strip()
+    return f"{base}（原始输出：{cleaned}）" if cleaned else base
+
+
+def sanitize_notification_image_id(raw: str) -> str:
+    """将任意标识规范为符合 ``NotificationImage`` 语法的资源 ID。"""
+    cleaned = _IMAGE_ID_INVALID_RE.sub("-", raw).strip("-._")
+    if not cleaned or not cleaned[0].isascii() or not cleaned[0].isalnum():
+        cleaned = f"img-{cleaned}" if cleaned else "img-diag"
+    return cleaned[:64]

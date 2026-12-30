@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from _fakes import (
@@ -24,9 +25,15 @@ from maanikki_adapter.contract import (
     RunReport,
     build_autostart_args,
     build_list_instances_args,
+    detect_unsupported_cli_flag,
+    effective_daily_proxy_times,
+    format_upgrade_hint,
+    game_day_string,
     parse_instance_list,
     parse_logs_delta,
     parse_maa_state,
+    sanitize_notification_image_id,
+    validate_iso_date_or_empty,
 )
 
 
@@ -134,6 +141,48 @@ class TestContractParsing(unittest.TestCase):
         self.assertIn("--control-file", args)
         self.assertIn("--run-report", args)
         self.assertEqual(build_list_instances_args(), ("--list-instances",))
+
+    def test_game_day_rollover_and_proxy_times_helpers(self) -> None:
+        cst = timezone(timedelta(hours=8))
+        before_reset = datetime(2026, 12, 26, 3, 59, 59, tzinfo=cst)
+        at_reset = datetime(2026, 12, 26, 4, 0, 0, tzinfo=cst)
+        self.assertEqual(game_day_string(before_reset), "2026-12-25")
+        self.assertEqual(game_day_string(at_reset), "2026-12-26")
+        self.assertEqual(
+            effective_daily_proxy_times(
+                last_proxy_date="2026-12-26", proxy_times=2, current_date="2026-12-26"
+            ),
+            2,
+        )
+        self.assertEqual(
+            effective_daily_proxy_times(
+                last_proxy_date="2026-12-25", proxy_times=2, current_date="2026-12-26"
+            ),
+            0,
+        )
+        self.assertEqual(validate_iso_date_or_empty("  "), "")
+        self.assertEqual(validate_iso_date_or_empty("2026-12-26"), "2026-12-26")
+        with self.assertRaises(ValueError):
+            validate_iso_date_or_empty("2026/12/26")
+
+    def test_upgrade_hint_and_image_id_sanitization(self) -> None:
+        self.assertTrue(
+            detect_unsupported_cli_flag(
+                "error: unrecognized arguments: --list-instances",
+                flag="--list-instances",
+            )
+        )
+        self.assertTrue(
+            detect_unsupported_cli_flag("未知参数 --control-file", flag="--control-file")
+        )
+        self.assertFalse(detect_unsupported_cli_flag("normal crash", flag="--list-instances"))
+        hint = format_upgrade_hint(flag="--list-instances", detail="unknown option")
+        self.assertIn("--list-instances", hint)
+        self.assertIn("最新版 MaaNikki", hint)
+        self.assertIn("unknown option", hint)
+        self.assertEqual(sanitize_notification_image_id("__bad id/1.png"), "bad-id-1.png")
+        self.assertEqual(sanitize_notification_image_id("中文"), "img-diag")
+        self.assertEqual(sanitize_notification_image_id("mn-abc-diag-1"), "mn-abc-diag-1")
 
 
 if __name__ == "__main__":

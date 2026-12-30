@@ -48,6 +48,24 @@ class TestConfigAndRestore(unittest.IsolatedAsyncioTestCase):
         self.assertIs(user._hide_quick_config(), UiVisibility.HIDE)
         self.assertIs(user._hide_plan_id(), UiVisibility.HIDE)
         self.assertIs(user._hide_config_path(), UiVisibility.HIDE)
+        self.assertIs(user._hide_last_proxy_date(), UiVisibility.HIDE)
+        self.assertIs(user._hide_proxy_times(), UiVisibility.HIDE)
+        self.assertIs(user._script_before_visibility(), UiVisibility.DISABLE)
+        self.assertIs(user._script_after_visibility(), UiVisibility.DISABLE)
+        user_hooks = MaaNikkiUserConfig(
+            info=MaaNikkiUserConfig.Info(
+                if_script_before_task=True,
+                if_script_after_task=True,
+                last_proxy_date="2026-12-26",
+                proxy_times=2,
+            )
+        )
+        self.assertIs(user_hooks._script_before_visibility(), UiVisibility.SHOW)
+        self.assertIs(user_hooks._script_after_visibility(), UiVisibility.SHOW)
+        hook_tags = {tag.text: tag.color for tag in user_hooks.compute_tags()}
+        self.assertIn("已跑：2026-12-26（2 次）", hook_tags)
+        with self.assertRaises(ValidationError):
+            MaaNikkiUserConfig.Info(last_proxy_date="invalid-date")
         tags = {tag.text: tag.color for tag in user.compute_tags()}
         self.assertEqual(tags["实例：全套日常"], "blue")
         self.assertEqual(tags["期限：无限"], "default")
@@ -74,6 +92,8 @@ class TestConfigAndRestore(unittest.IsolatedAsyncioTestCase):
 
     def test_script_config_hides_game_binding_and_validates_exe_name(self) -> None:
         cfg = MaaNikkiConfig(info=MaaNikkiConfig.Info(install_dir=self.install_dir))
+        self.assertEqual(cfg.info.proxy_times_limit, 0)
+        self.assertTrue(cfg.info.attach_failure_screenshots)
         self.assertIs(cfg._hide_game_binding(), UiVisibility.HIDE)
         self.assertIs(cfg._inherited_device_visibility(), UiVisibility.HIDE)
         self.assertIs(cfg._hide_execution_session(), UiVisibility.HIDE)
@@ -93,7 +113,11 @@ class TestConfigAndRestore(unittest.IsolatedAsyncioTestCase):
         )
         config_path = self.install_dir / "config" / "mxu-MaaNikki.json"
         config_path.parent.mkdir(parents=True)
-        original = {"version": "1.0", "instances": [{"id": "a"}], "settings": {}}
+        original = {
+            "version": "1.0",
+            "instances": [{"id": "a", "name": "全套日常"}, {"id": "inst-b"}],
+            "settings": {},
+        }
         config_path.write_text(json.dumps(original), encoding="utf-8")
 
         # 构造私有账本文件以确认不会被备份或触碰
@@ -126,8 +150,14 @@ class TestConfigAndRestore(unittest.IsolatedAsyncioTestCase):
             saved_dir = archive.archive_files(files, backup_root)
             assert saved_dir is not None
             preview = await NATIVE_RESTORE_POOL.preview(ctx, saved_dir.name)
-            self.assertEqual(preview["instance_count"], 1)
+            self.assertEqual(preview["instance_count"], 2)
             self.assertEqual(preview["config_file"], "mxu-MaaNikki.json")
+            self.assertEqual(preview["instance_names"], ["全套日常", "inst-b"])
+
+            # 非 mxu-*.json 文件不得干扰预览
+            (saved_dir / "accounts.json").write_text('{"secret":1}', encoding="utf-8")
+            preview_filtered = await NATIVE_RESTORE_POOL.preview(ctx, saved_dir.name)
+            self.assertEqual(preview_filtered["config_file"], "mxu-MaaNikki.json")
 
             modified = {"version": "2.0", "instances": [], "settings": {}}
             config_path.write_text(json.dumps(modified), encoding="utf-8")

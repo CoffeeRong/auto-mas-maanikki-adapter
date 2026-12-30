@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from auto_mas_core import (
     ConfigCollection,
+    FilePath,
     FolderPath,
     ScriptEntry,
     TagItem,
@@ -19,7 +20,11 @@ from auto_mas_core import (
 )
 from pydantic import BeforeValidator, Field, field_validator
 
-from .contract import DEFAULT_EXE_NAME, PartialFailurePolicy
+from .contract import (
+    DEFAULT_EXE_NAME,
+    PartialFailurePolicy,
+    validate_iso_date_or_empty,
+)
 
 DIRECT_MODE: Literal["native"] = "native"
 
@@ -92,6 +97,30 @@ class MaaNikkiUserConfig(UserEntry):
     def _hide_plan_id(self) -> UiVisibility:
         return UiVisibility.HIDE
 
+    @ui_visibility("info.last_proxy_date")
+    def _hide_last_proxy_date(self) -> UiVisibility:
+        return UiVisibility.HIDE
+
+    @ui_visibility("info.proxy_times")
+    def _hide_proxy_times(self) -> UiVisibility:
+        return UiVisibility.HIDE
+
+    @ui_visibility("info.script_before_task")
+    def _script_before_visibility(self) -> UiVisibility:
+        return (
+            UiVisibility.SHOW
+            if self.info.if_script_before_task
+            else UiVisibility.DISABLE
+        )
+
+    @ui_visibility("info.script_after_task")
+    def _script_after_visibility(self) -> UiVisibility:
+        return (
+            UiVisibility.SHOW
+            if self.info.if_script_after_task
+            else UiVisibility.DISABLE
+        )
+
     class Info(UserEntry.Info):
         mode: Annotated[
             Literal["native"],
@@ -110,6 +139,16 @@ class MaaNikkiUserConfig(UserEntry):
             ge=-1,
             description="剩余代理天数（-1 表示无限）",
         )
+        last_proxy_date: str = Field(
+            default="",
+            description="上次代理日期（YYYY-MM-DD，东四区游戏日）",
+        )
+        proxy_times: int = Field(
+            default=0,
+            ge=0,
+            le=9999,
+            description="当日已代理次数",
+        )
         instance_name: Annotated[
             str,
             select(option_source="instances", depends_on={"configUid": "$uid"}),
@@ -118,10 +157,31 @@ class MaaNikkiUserConfig(UserEntry):
             default="",
             description="MaaNikki 实例名称（通过 --list-instances 实时枚举）",
         )
+        if_script_before_task: Annotated[bool, ui(span=6)] = Field(
+            default=False,
+            description="是否在任务前执行自定义脚本",
+        )
+        script_before_task: Annotated[FilePath, ui(span=18)] = Field(
+            default=None,
+            description="任务前自定义脚本路径",
+        )
+        if_script_after_task: Annotated[bool, ui(span=6)] = Field(
+            default=False,
+            description="是否在任务后执行自定义脚本",
+        )
+        script_after_task: Annotated[FilePath, ui(span=18)] = Field(
+            default=None,
+            description="任务后自定义脚本路径",
+        )
         notes: Annotated[str, ui(widget="textarea", span=24)] = Field(
             default="",
             description="备注",
         )
+
+        @field_validator("last_proxy_date")
+        @classmethod
+        def _check_last_proxy_date(cls, value: str) -> str:
+            return validate_iso_date_or_empty(value)
 
     info: Info = Field(default_factory=Info, description="用户信息")
 
@@ -148,6 +208,14 @@ class MaaNikkiUserConfig(UserEntry):
             tags.append(TagItem(text=f"代理：{proxy}", color="blue"))
         else:
             tags.append(TagItem(text="代理：未记录", color="orange"))
+
+        if self.info.last_proxy_date and self.info.proxy_times > 0:
+            tags.append(
+                TagItem(
+                    text=f"已跑：{self.info.last_proxy_date}（{self.info.proxy_times} 次）",
+                    color="default",
+                )
+            )
 
         notes = self.info.notes.strip()
         if notes:
@@ -180,13 +248,23 @@ class MaaNikkiConfig(ScriptEntry):
             default=DEFAULT_EXE_NAME,
             description="MaaNikki 可执行文件名",
         )
-        if_elevated: Annotated[bool, ui(span=6)] = Field(
+        if_elevated: Annotated[bool, ui(span=8)] = Field(
             default=False,
             description="以管理员权限启动（UAC 提权）",
         )
-        if_kill_on_cancel: Annotated[bool, ui(span=6)] = Field(
+        if_kill_on_cancel: Annotated[bool, ui(span=8)] = Field(
             default=True,
             description="取消或超时后强制结束残留进程",
+        )
+        attach_failure_screenshots: Annotated[bool, ui(span=8)] = Field(
+            default=True,
+            description="失败或部分失败时附带最新诊断截图到通知",
+        )
+        proxy_times_limit: Annotated[int, ui(span=8)] = Field(
+            default=0,
+            ge=0,
+            le=9999,
+            description="每日代理次数上限（0 表示不限）",
         )
         run_times_limit: Annotated[int, ui(span=8)] = Field(
             default=2,

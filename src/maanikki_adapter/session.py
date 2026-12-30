@@ -3,24 +3,32 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 import httpx
 from auto_mas_core.utils import (
     ProcessInfo,
     ProcessManager,
+    ProcessResult,
+    ProcessRunner,
     get_logger,
     sanitize_log_message,
 )
 
 from .contract import (
     DEFAULT_EXE_NAME,
+    IMAGE_MIME_BY_SUFFIX,
     LOGGER_NAME,
     LOGS_PATH,
+    MAX_NOTIFICATION_IMAGE_BYTES,
+    MAX_NOTIFICATION_IMAGES,
+    NOTIFICATION_IMAGE_SUFFIXES,
     STATE_PATH,
     ContractError,
     ControlInfo,
@@ -28,18 +36,28 @@ from .contract import (
     RuntimeLogEntry,
     build_autostart_args,
     build_list_instances_args,
+    detect_unsupported_cli_flag,
+    format_upgrade_hint,
     parse_instance_list,
     parse_logs_delta,
     parse_maa_state,
+    sanitize_notification_image_id,
 )
 
 logger = get_logger(LOGGER_NAME)
+
+DEFAULT_HOOK_TIMEOUT_SECONDS = 600.0
+MAX_HOOK_OUTPUT_CHARS = 32_000
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+)
 
 ClockFn = Callable[[], float]
 SleepFn = Callable[[float], Awaitable[None]]
 LogCallback = Callable[[tuple[RuntimeLogEntry, ...]], Awaitable[None]]
 ProcessManagerFactory = Callable[[], ProcessManager]
 HttpClientFactory = Callable[[], httpx.AsyncClient]
+HookProcessRunner = Callable[..., Awaitable[ProcessResult]]
 
 
 class SessionError(RuntimeError):
@@ -117,6 +135,29 @@ class SessionResult:
     logs_seen: int
 
 
+@dataclass(frozen=True)
+class DiagnosticImage:
+    """待附带进通知的诊断截图快照（已通过路径边界与大小校验）。"""
+
+    image_id: str
+    label: str
+    data: bytes
+    mime_type: str
+    source_path: Path
+
+
+@dataclass(frozen=True)
+class HookRunResult:
+    """单次账号前置/后置自定义钩子脚本执行结果。"""
+
+    status: Literal["success", "failed", "timeout", "cancelled"]
+    returncode: int | None
+    stdout: str
+    stderr: str
+    elapsed_seconds: float
+    message: str
+
+
 def _default_process_manager() -> ProcessManager:
     return ProcessManager(reseek_target=False)
 
@@ -168,6 +209,240 @@ def validate_installation(
     return exe_path
 
 
+def check_installation_hints(*, install_dir: Path) -> tuple[str, ...]:
+    """检查公开目录标识并给出非阻断提示（绝不读取任何私有账本）。"""
+    hints: list[str] = []
+    if not (install_dir / "interface.json").is_file():
+        hints.append(
+            f"未在安装目录检测到 interface.json（{install_dir}），"
+            "请确认选择 MaaNikki 安装根目录"
+        )
+    return tuple(hints)
+
+
+def _strip_and_bound_output(raw: str, *, max_chars: int = MAX_HOOK_OUTPUT_CHARS) -> str:
+    cleaned = sanitize_log_message(_ANSI_ESCAPE_RE.sub("", raw))
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return f"…（已截断前半输出）\n{cleaned[-max_chars:]}"
+
+
+def build_hook_command(script_path: Path) -> list[str]:
+    """按平台与后缀构造受支持的自定义钩子脚本执行命令。"""
+    suffix = script_path.suffix.lower()
+    if suffix == ".py":
+        return [sys.executable, str(script_path)]
+    if suffix == ".exe":
+        return [str(script_path)]
+    if suffix == ".js":
+        return ["node", str(script_path)]
+    if suffix == ".ps1":
+        interpreter = "powershell.exe" if sys.platform == "win32" else "pwsh"
+        return [
+            interpreter,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script_path),
+        ]
+    if suffix in {".bat", ".cmd"}:
+        if sys.platform != "win32":
+            raise SessionError(f"当前平台不支持批处理脚本: {script_path.name}")
+        return ["cmd.exe", "/c", str(script_path)]
+    if suffix == ".sh":
+        return ["/bin/bash" if sys.platform == "darwin" else "bash", str(script_path)]
+    if suffix == ".zsh":
+        return ["/bin/zsh" if sys.platform == "darwin" else "zsh", str(script_path)]
+    if sys.platform != "win32" and not suffix:
+        try:
+            with script_path.open("rb") as stream:
+                if stream.read(2) == b"#!":
+                    return [str(script_path.resolve())]
+        except OSError as exc:
+            raise SessionError(f"无法读取钩子脚本 {script_path}: {exc}") from exc
+    raise SessionError(
+        f"不支持的钩子脚本类型: {script_path.name}"
+        "（支持 .py / .ps1 / .bat / .cmd / .sh / .zsh / .js / .exe）"
+    )
+
+
+async def run_hook_script(
+    *,
+    script_path: Path,
+    label: str,
+    timeout_seconds: float = DEFAULT_HOOK_TIMEOUT_SECONDS,
+    clock: ClockFn | None = None,
+    process_runner: HookProcessRunner | None = None,
+) -> HookRunResult:
+    """在取消保护下执行账号级自定义钩子脚本并返回脱敏结果。
+
+    取消信号（``asyncio.CancelledError``）会清理进程树后继续上抛，不被吞没。
+    """
+    timer: ClockFn = clock or time.monotonic
+    if not script_path.is_file():
+        return HookRunResult(
+            status="failed",
+            returncode=None,
+            stdout="",
+            stderr="",
+            elapsed_seconds=0.0,
+            message=f"{label}脚本不存在: {script_path}",
+        )
+    try:
+        command = build_hook_command(script_path)
+    except SessionError as exc:
+        return HookRunResult(
+            status="failed",
+            returncode=None,
+            stdout="",
+            stderr="",
+            elapsed_seconds=0.0,
+            message=str(exc),
+        )
+
+    runner: HookProcessRunner = process_runner or ProcessRunner.run_process
+    started_at = timer()
+    try:
+        result = await runner(
+            command[0],
+            *command[1:],
+            cwd=script_path.parent,
+            timeout=timeout_seconds,
+            kill_tree_on_cancel=True,
+        )
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        elapsed = max(0.0, timer() - started_at)
+        return HookRunResult(
+            status="timeout",
+            returncode=None,
+            stdout="",
+            stderr="",
+            elapsed_seconds=elapsed,
+            message=f"{label}执行超时（>{timeout_seconds:g}s）",
+        )
+    except (OSError, RuntimeError) as exc:
+        elapsed = max(0.0, timer() - started_at)
+        return HookRunResult(
+            status="failed",
+            returncode=None,
+            stdout="",
+            stderr="",
+            elapsed_seconds=elapsed,
+            message=f"{label}启动或执行异常: {exc}",
+        )
+
+    elapsed = max(0.0, timer() - started_at)
+    stdout = _strip_and_bound_output(result.stdout)
+    stderr = _strip_and_bound_output(result.stderr)
+    if result.returncode == 0:
+        return HookRunResult(
+            status="success",
+            returncode=0,
+            stdout=stdout,
+            stderr=stderr,
+            elapsed_seconds=elapsed,
+            message=f"{label}执行成功（返回码 0，用时 {elapsed:.1f}s）",
+        )
+    return HookRunResult(
+        status="failed",
+        returncode=result.returncode,
+        stdout=stdout,
+        stderr=stderr,
+        elapsed_seconds=elapsed,
+        message=f"{label}执行失败（返回码 {result.returncode}，用时 {elapsed:.1f}s）",
+    )
+
+
+def collect_diagnostic_images(
+    *,
+    diagnostics_dir: str | Path,
+    install_dir: Path,
+    image_id_prefix: str,
+    limit: int = MAX_NOTIFICATION_IMAGES,
+    max_bytes: int = MAX_NOTIFICATION_IMAGE_BYTES,
+) -> tuple[DiagnosticImage, ...]:
+    """从 ``RunReport.diagnostics_dir`` 选取最新错误截图并控制数量与体积。
+
+    仅读取报告公开声明的诊断目录，越界软链、空文件、超限文件与读取失败均记告警并跳过。
+    """
+    if limit <= 0:
+        return ()
+    raw_dir = Path(diagnostics_dir)
+    candidate_dir = raw_dir if raw_dir.is_absolute() else install_dir / raw_dir
+    try:
+        resolved_root = candidate_dir.resolve(strict=True)
+    except OSError as exc:
+        logger.warning(f"诊断目录不存在或不可访问，跳过截图附带: {candidate_dir}: {exc}")
+        return ()
+    if not resolved_root.is_dir():
+        logger.warning(f"诊断路径不是目录，跳过截图附带: {resolved_root}")
+        return ()
+
+    candidates: list[tuple[int, str, Path]] = []
+    try:
+        entries = list(resolved_root.rglob("*"))
+    except OSError as exc:
+        logger.warning(f"扫描诊断目录失败，跳过截图附带: {resolved_root}: {exc}")
+        return ()
+
+    for path in entries:
+        if path.suffix.lower() not in NOTIFICATION_IMAGE_SUFFIXES:
+            continue
+        try:
+            resolved_file = path.resolve(strict=True)
+            if not resolved_file.is_relative_to(resolved_root):
+                logger.warning(f"跳过越界诊断截图路径: {path}")
+                continue
+            stat = resolved_file.stat()
+            if not resolved_file.is_file():
+                continue
+        except OSError as exc:
+            logger.warning(f"读取诊断截图属性失败，跳过: {path}: {exc}")
+            continue
+        candidates.append((stat.st_mtime_ns, resolved_file.name, resolved_file))
+
+    if not candidates:
+        return ()
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    selected: list[DiagnosticImage] = []
+    for _mtime, name, file_path in candidates:
+        if len(selected) >= limit:
+            break
+        try:
+            size = file_path.stat().st_size
+            if size <= 0:
+                logger.warning(f"跳过空的诊断截图文件: {file_path}")
+                continue
+            if size > max_bytes:
+                logger.warning(
+                    f"诊断截图超过通知大小上限（{size} > {max_bytes} 字节），跳过: {file_path}"
+                )
+                continue
+            data = file_path.read_bytes()
+        except OSError as exc:
+            logger.warning(f"读取诊断截图内容失败，跳过: {file_path}: {exc}")
+            continue
+        mime_type = IMAGE_MIME_BY_SUFFIX[file_path.suffix.lower()]
+        index = len(selected) + 1
+        selected.append(
+            DiagnosticImage(
+                image_id=sanitize_notification_image_id(
+                    f"{image_id_prefix}-diag-{index}"
+                ),
+                label=f"错误截图：{name}",
+                data=data,
+                mime_type=mime_type,
+                source_path=file_path,
+            )
+        )
+    selected.reverse()
+    return tuple(selected)
+
+
 async def list_instances(
     *,
     exe_path: Path,
@@ -216,7 +491,13 @@ async def list_instances(
             ) from exc
         if proc.returncode != 0:
             err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-            detail = sanitize_log_message(err_text) if err_text else "无错误输出"
+            out_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+            combined = "\n".join(part for part in (err_text, out_text) if part)
+            detail = sanitize_log_message(combined) if combined else "无错误输出"
+            if detect_unsupported_cli_flag(combined, flag="--list-instances"):
+                raise SessionError(
+                    format_upgrade_hint(flag="--list-instances", detail=detail)
+                )
             raise SessionError(
                 f"--list-instances 返回异常退出码 {proc.returncode}: {detail}"
             )
@@ -224,7 +505,7 @@ async def list_instances(
             return parse_instance_list(stdout_bytes)
         except ContractError as exc:
             raise SessionError(
-                f"--list-instances 输出不符合契约，请升级或检查 MaaNikki: {exc}"
+                format_upgrade_hint(flag="--list-instances", detail=str(exc))
             ) from exc
     finally:
         try:
@@ -482,8 +763,8 @@ class MaaNikkiSession:
             if self._clock() >= control_deadline:
                 await self.stop(reason="等待控制文件超时")
                 raise SessionError(
-                    f"等待 MaaNikki 控制文件超时（>{cfg.startup_control_timeout_seconds:g}s），"
-                    "请确认 MaaNikki 支持 --control-file 契约"
+                    f"等待 MaaNikki 控制文件超时（>{cfg.startup_control_timeout_seconds:g}s）。"
+                    f"{format_upgrade_hint(flag='--control-file')}"
                 )
             await self._sleep(cfg.poll_interval_seconds)
 
@@ -653,7 +934,8 @@ class MaaNikkiSession:
         report_path = self._config.report_path
         if not report_path.is_file():
             reason = failure_reason or (
-                "未生成运行报告（--run-report），请升级或检查 MaaNikki 版本及崩溃日志"
+                "未生成运行报告。"
+                f"{format_upgrade_hint(flag='--run-report')}，或检查崩溃日志"
             )
             return failure_kind or "missing_report", reason
         try:

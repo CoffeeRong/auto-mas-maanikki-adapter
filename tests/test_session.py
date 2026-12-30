@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import httpx
 from _fakes import (
@@ -20,12 +23,18 @@ from _fakes import (
 
 install_auto_mas_core_stub()
 
+from auto_mas_core.utils import ProcessResult
+
 from maanikki_adapter.contract import RunOutcome
 from maanikki_adapter.session import (
     MaaNikkiSession,
     SessionConfig,
     SessionError,
+    build_hook_command,
+    check_installation_hints,
+    collect_diagnostic_images,
     list_instances,
+    run_hook_script,
     validate_installation,
 )
 
@@ -88,6 +97,125 @@ class TestSession(unittest.IsolatedAsyncioTestCase):
                 exe_path=self.exe_path,
                 process_manager_factory=lambda: bad_mgr,
             )
+
+    async def test_list_instances_gives_upgrade_hint_on_legacy_cli(self) -> None:
+        legacy_mgr = FakeProcessManager(
+            stderr=b"error: unrecognized arguments: --list-instances",
+            returncode=2,
+        )
+        with self.assertRaises(SessionError) as ctx:
+            await list_instances(
+                exe_path=self.exe_path,
+                process_manager_factory=lambda: legacy_mgr,
+            )
+        message = str(ctx.exception)
+        self.assertIn("--list-instances", message)
+        self.assertIn("最新版 MaaNikki", message)
+        self.assertIn("升级", message)
+
+    def test_installation_hints_and_diagnostic_image_collection(self) -> None:
+        hints = check_installation_hints(install_dir=self.root)
+        self.assertEqual(len(hints), 1)
+        self.assertIn("interface.json", hints[0])
+        (self.root / "interface.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(check_installation_hints(install_dir=self.root), ())
+
+        diag = self.root / "debug" / "on_error"
+        diag.mkdir(parents=True)
+        for idx in range(1, 6):
+            shot = diag / f"err_{idx}.png"
+            shot.write_bytes(b"pngdata" + str(idx).encode("ascii"))
+            os.utime(shot, (1000 + idx, 1000 + idx))
+        (diag / "empty.png").write_bytes(b"")
+        (diag / "huge.png").write_bytes(b"x" * 200)
+        (diag / "note.txt").write_text("ignored", encoding="utf-8")
+
+        images = collect_diagnostic_images(
+            diagnostics_dir="debug/on_error",
+            install_dir=self.root,
+            image_id_prefix="mn-test",
+            limit=3,
+            max_bytes=100,
+        )
+        self.assertEqual(len(images), 3)
+        self.assertEqual(
+            [item.source_path.name for item in images],
+            ["err_3.png", "err_4.png", "err_5.png"],
+        )
+        self.assertTrue(all(item.mime_type == "image/png" for item in images))
+        self.assertEqual(len({item.image_id for item in images}), 3)
+        self.assertEqual(
+            collect_diagnostic_images(
+                diagnostics_dir="debug/missing",
+                install_dir=self.root,
+                image_id_prefix="mn-test",
+            ),
+            (),
+        )
+
+    async def test_hook_command_builder_and_runner(self) -> None:
+        py_script = self.root / "hook.py"
+        py_script.write_text("print('ok')\n", encoding="utf-8")
+        self.assertEqual(build_hook_command(py_script), [sys.executable, str(py_script)])
+        bat_script = self.root / "hook.bat"
+        bat_script.write_text("@echo off\n", encoding="utf-8")
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertEqual(build_hook_command(bat_script), ["cmd.exe", "/c", str(bat_script)])
+        with mock.patch.object(sys, "platform", "linux"):
+            with self.assertRaises(SessionError):
+                build_hook_command(bat_script)
+        bad_script = self.root / "hook.xyz"
+        bad_script.write_text("?", encoding="utf-8")
+        with self.assertRaises(SessionError):
+            build_hook_command(bad_script)
+
+        clock = FakeClock()
+
+        async def ok_runner(*_args, **_kwargs) -> ProcessResult:
+            clock.value += 2.5
+            return ProcessResult(stdout="\x1b[32mhello\x1b[0m", stderr="warn", returncode=0)
+
+        ok = await run_hook_script(
+            script_path=py_script,
+            label="任务前脚本",
+            clock=clock,
+            process_runner=ok_runner,
+        )
+        self.assertEqual(ok.status, "success")
+        self.assertEqual(ok.stdout, "hello")
+        self.assertEqual(ok.stderr, "warn")
+        self.assertAlmostEqual(ok.elapsed_seconds, 2.5)
+
+        async def timeout_runner(*_args, **_kwargs) -> ProcessResult:
+            raise TimeoutError
+
+        timed_out = await run_hook_script(
+            script_path=py_script,
+            label="任务前脚本",
+            clock=clock,
+            process_runner=timeout_runner,
+        )
+        self.assertEqual(timed_out.status, "timeout")
+
+        async def cancel_runner(*_args, **_kwargs) -> ProcessResult:
+            raise asyncio.CancelledError
+
+        with self.assertRaises(asyncio.CancelledError):
+            await run_hook_script(
+                script_path=py_script,
+                label="任务前脚本",
+                clock=clock,
+                process_runner=cancel_runner,
+            )
+
+        missing = await run_hook_script(
+            script_path=self.root / "nope.py",
+            label="任务前脚本",
+            clock=clock,
+            process_runner=ok_runner,
+        )
+        self.assertEqual(missing.status, "failed")
+        self.assertIn("不存在", missing.message)
 
     async def test_run_polls_state_logs_rebinds_elevated_pid_and_reads_report(self) -> None:
         clock = FakeClock()

@@ -182,7 +182,9 @@ async def _preview_native(ctx: RestoreContext, ts: str) -> dict[str, object]:
     candidates = [
         (rel, path)
         for rel, path in sorted(archive.dir_files(backup_dir).items())
-        if rel not in archive.META_FILE_NAMES and path.suffix.lower() == ".json"
+        if rel not in archive.META_FILE_NAMES
+        and path.name.startswith("mxu")
+        and path.suffix.lower() == ".json"
     ]
     if not candidates:
         raise ValueError(f"备份中未找到 MaaNikki 配置文件: {ts}")
@@ -191,12 +193,38 @@ async def _preview_native(ctx: RestoreContext, ts: str) -> dict[str, object]:
     instances = parsed.get("instances")
     if instances is not None and not isinstance(instances, list):
         raise ValueError(f"备份配置 instances 字段必须是数组: {json_path}")
+    instance_names = _extract_preview_instance_names(instances, source=json_path)
     version = parsed.get("version")
     return {
         "config_file": rel_name,
         "version": version if isinstance(version, str) else None,
         "instance_count": len(instances) if isinstance(instances, list) else 0,
+        "instance_names": instance_names,
     }
+
+
+def _extract_preview_instance_names(
+    instances: list[object] | None, *, source: Path
+) -> list[str]:
+    """从公开 ``mxu-*.json`` 的 ``instances`` 数组提取实例名称列表。"""
+    if instances is None:
+        return []
+    names: list[str] = []
+    for idx, item in enumerate(instances):
+        if not isinstance(item, dict):
+            raise ValueError(f"备份配置 instances[{idx}] 必须是对象: {source}")
+        raw_name = item.get("name")
+        if raw_name is not None and not isinstance(raw_name, str):
+            raise ValueError(f"备份配置 instances[{idx}].name 必须是字符串: {source}")
+        if isinstance(raw_name, str) and raw_name.strip():
+            names.append(raw_name.strip())
+            continue
+        raw_id = item.get("id")
+        if raw_id is not None and not isinstance(raw_id, str):
+            raise ValueError(f"备份配置 instances[{idx}].id 必须是字符串: {source}")
+        if isinstance(raw_id, str) and raw_id.strip():
+            names.append(raw_id.strip())
+    return names
 
 
 async def _restore_native(ctx: RestoreContext, ts: str) -> None:
