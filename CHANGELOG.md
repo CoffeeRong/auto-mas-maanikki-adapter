@@ -9,7 +9,7 @@
 - **单账号任务前 / 任务后自定义钩子脚本**：参考 AUTO-MAS 通用账号模型，新增 `if_script_before_task` / `script_before_task` 与 `if_script_after_task` / `script_after_task` 配置（支持 `.py` / `.ps1` / `.bat` / `.cmd` / `.sh` / `.zsh` / `.js` / `.exe` 及带 shebang 的 POSIX 可执行脚本），通过 `ProcessRunner.run_process(..., kill_tree_on_cancel=True)` 在受取消保护下执行，输出脱敏后写入阶段日志与历史归档，任务中途取消时仍保证后置脚本成对执行一次。
 
 ### 工程与 CI
-- 升级 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 中的 GitHub Actions 至原生 Node 24 版本（`actions/checkout@v7`、`astral-sh/setup-uv@v10`、`actions/upload-artifact@v7`、`actions/download-artifact@v8`），消除 Node 20 deprecation 告警。
+- 升级 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 中的 GitHub Actions 至原生 Node 24 版本（`actions/checkout@v7`、`astral-sh/setup-uv@v10.4.2`、`actions/upload-artifact@v7`、`actions/download-artifact@v8`），消除 Node 20 deprecation 告警。
 - 新增 `.github/workflows/compliance.yml`，构建 `.whl` 后自动调用 AUTO-MAS 官方可复用合规工作流 `AUTO-MAS-Project/AUTO-MAS/.github/workflows/plugin-compliance-reusable.yml@dev` 进行静态零执行扫描与隔离安装校验。
 
 ## [0.1.0b3] - 2026-12-29
