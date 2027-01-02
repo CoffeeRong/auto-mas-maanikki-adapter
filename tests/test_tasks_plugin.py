@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import tempfile
+import types
 import unittest
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -740,6 +741,134 @@ class TestTasksAndPlugin(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, ["任务后脚本:after.py"])
         self.assertIn("未配置脚本路径", h_c.records[0].logs)
         self.assertIn("post-out", h_c.records[0].logs)
+
+    async def test_history_structured_data_and_user_notify_noise_filtering(self) -> None:
+        # 1. 普通成功 + only_on_failure=True -> 账号通知静默，HistoryWrite.data 结构化字段齐全
+        exp1, u1, c1, h1, n1, _s1 = await self._build_fixture(
+            results=[
+                self._make_result(
+                    _make_report(outcome=RunOutcome.SUCCEEDED, exit_code=0, message="全部完成")
+                )
+            ],
+        )
+        c1.notify.enabled = True
+        c1.notify.only_on_failure = True
+        c1.notify.notify_on_giant_meteor = True
+        await exp1.check()
+        w1 = exp1.build_worker(u1, c1, device=None)
+        await w1.main_logic()
+        await w1.finish()
+
+        self.assertEqual(len(n1.user_calls), 0)
+        self.assertEqual(len(h1.records), 1)
+        data1 = h1.records[0].data
+        run1 = data1["maanikki_run"]
+        run1_val = run1.value if hasattr(run1, "value") else run1["value"]
+        self.assertEqual(run1_val["instance_name"], "全套日常")
+        self.assertEqual(run1_val["outcome"], "succeeded")
+        self.assertEqual(run1_val["exit_code"], 0)
+        self.assertEqual(run1_val["attempts"], 1)
+        self.assertFalse(run1_val["giant_meteor_found"])
+
+        # 2. 成功但命中巨型陨星 + only_on_failure=True + notify_on_giant_meteor=True -> 强制推送高亮提醒
+        exp2, u2, c2, h2, n2, _s2 = await self._build_fixture(
+            results=[
+                self._make_result(
+                    _make_report(
+                        outcome=RunOutcome.SUCCEEDED,
+                        exit_code=0,
+                        message="全部完成",
+                        highlights=(HIGHLIGHT_GIANT_METEOR,),
+                    )
+                )
+            ],
+        )
+        c2.notify.enabled = True
+        c2.notify.only_on_failure = True
+        c2.notify.notify_on_giant_meteor = True
+        await exp2.check()
+        w2 = exp2.build_worker(u2, c2, device=None)
+        await w2.main_logic()
+        await w2.finish()
+
+        self.assertEqual(len(n2.user_calls), 1)
+        self.assertIn("巨型陨星提醒", n2.user_calls[0]["payload"].title)
+        run2 = h2.records[0].data["maanikki_run"]
+        run2_val = run2.value if hasattr(run2, "value") else run2["value"]
+        self.assertTrue(run2_val["giant_meteor_found"])
+        self.assertEqual(run2_val["highlights"], [HIGHLIGHT_GIANT_METEOR])
+        meteor_cnt = h2.records[0].data["giant_meteor_found"]
+        self.assertEqual(
+            meteor_cnt.value if hasattr(meteor_cnt, "value") else meteor_cnt["value"],
+            1,
+        )
+
+    async def test_log_analysis_nodes_and_obs_failure_replay_attachment(self) -> None:
+        from maanikki_adapter.contract import InstanceRuntimeState, TaskProgressItem
+        from maanikki_adapter.reporting import build_log_analysis_nodes
+
+        state = InstanceRuntimeState(
+            instance_id="inst-1",
+            is_running=True,
+            connected=True,
+            resource_loaded=True,
+            tasker_inited=True,
+            progress_signature="sig-1",
+            overall_status="Running",
+            task_items=(
+                TaskProgressItem(task_id="登录签到", status="succeeded", order=1),
+                TaskProgressItem(task_id="朝夕心愿", status="running", order=2),
+                TaskProgressItem(task_id="美鸭梨挖掘", status="failed", order=3),
+            ),
+        )
+        live_nodes = build_log_analysis_nodes(state, timestamp=FIXED_START.timestamp())
+        self.assertEqual(
+            [(n.node_id, n.status) for n in live_nodes],
+            [
+                ("maanikki/登录签到", "success"),
+                ("maanikki/朝夕心愿", "running"),
+                ("maanikki/美鸭梨挖掘", "failed"),
+            ],
+        )
+
+        replay_file = self.root / "failure_replay.mp4"
+        replay_file.write_bytes(b"mp4-stub")
+        replay_calls = 0
+
+        async def fake_save_replay() -> object:
+            nonlocal replay_calls
+            replay_calls += 1
+            return types.SimpleNamespace(path=replay_file, archive_mode="copy")
+
+        fail_report = _make_report(
+            outcome=RunOutcome.FAILED,
+            exit_code=1,
+            message="识别超时",
+            failed_tasks=(FailedTask(label="朝夕心愿", detail="超时"),),
+        )
+        exp_fail, u_fail, c_fail, h_fail, _n_fail, _s_fail = await self._build_fixture(
+            run_times_limit=1,
+            results=[self._make_result(fail_report), self._make_result(fail_report)],
+        )
+        exp_fail.script_config.info.failure_replay_enabled = True
+        await exp_fail.script_config.commit()
+        exp_fail._replay_saver = fake_save_replay
+        await exp_fail.check()
+        w_fail = exp_fail.build_worker(u_fail, c_fail, device=None)
+        await w_fail.main_logic()
+        await w_fail.finish()
+
+        self.assertEqual(replay_calls, 1)
+        self.assertEqual(len(h_fail.records[0].attachments), 1)
+        attachment = h_fail.records[0].attachments[0]
+        self.assertEqual(attachment.kind, "video")
+        self.assertEqual(attachment.role, "failure_replay")
+        self.assertEqual(attachment.path, replay_file)
+        if hasattr(u_fail, "log_analysis"):
+            self.assertEqual(u_fail.log_analysis.close_reason, "worker_error")
+            self.assertTrue(len(u_fail.log_analysis.nodes) >= 1)
+        else:
+            self.assertEqual(u_fail._published_log_analysis[-1][1], "worker_error")
 
 
 if __name__ == "__main__":

@@ -96,7 +96,7 @@ class TestConfigAndRestore(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cfg.info.attach_failure_screenshots)
         self.assertIs(cfg._hide_game_binding(), UiVisibility.HIDE)
         self.assertIs(cfg._inherited_device_visibility(), UiVisibility.HIDE)
-        self.assertIs(cfg._hide_execution_session(), UiVisibility.HIDE)
+        self.assertIs(cfg._failure_replay_visibility(), UiVisibility.HIDE)
         with self.assertRaises(ValidationError):
             MaaNikkiConfig.Info(exe_name="../bad.exe")
 
@@ -185,6 +185,196 @@ class TestConfigAndRestore(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(sys, "platform", "win32"):
             with self.assertRaises(ValueError):
                 await NATIVE_RESTORE_POOL.files(ctx)
+
+    async def test_declarative_actions_discover_test_contract_and_reset_proxy(self) -> None:
+        from auto_mas_core import PluginError
+
+        from maanikki_adapter.session import discover_installation
+
+        no_iface = self.root / "cand_no_iface"
+        no_iface.mkdir()
+        (no_iface / "MaaNikki.exe").write_bytes(b"stub")
+
+        with_iface = self.root / "cand_with_iface"
+        with_iface.mkdir()
+        (with_iface / "MaaNikki.exe").write_bytes(b"stub")
+        (with_iface / "interface.json").write_text('{"name":"MaaNikki"}', encoding="utf-8")
+
+        found = discover_installation(search_roots=[no_iface, with_iface])
+        self.assertEqual(found, with_iface)
+
+        script_cfg = MaaNikkiConfig(info=MaaNikkiConfig.Info(install_dir=with_iface))
+        await script_cfg.activate()
+        self.assertEqual(script_cfg._disable_last_action_result(), UiVisibility.DISABLE)
+
+        async def fake_list(*, exe_path: Path) -> tuple[str, ...]:
+            self.assertEqual(exe_path, with_iface / "MaaNikki.exe")
+            return ("全套日常", "周本")
+
+        with mock.patch("maanikki_adapter.config.list_instances", side_effect=fake_list):
+            await script_cfg._test_contract()
+        self.assertIn("检测到 2 个实例", script_cfg.action.last_action_result)
+        self.assertIn("全套日常", script_cfg.action.last_action_result)
+
+        bad_cfg = MaaNikkiConfig(info=MaaNikkiConfig.Info(install_dir=self.root / "missing"))
+        await bad_cfg.activate()
+        with self.assertRaises(PluginError):
+            await bad_cfg._test_contract()
+        self.assertIn("环境检查失败", bad_cfg.action.last_action_result)
+
+        user_cfg = MaaNikkiUserConfig(
+            info=MaaNikkiUserConfig.Info(last_proxy_date="2026-12-26", proxy_times=3)
+        )
+        await user_cfg.activate()
+        await user_cfg._reset_daily_proxy()
+        self.assertEqual(user_cfg.info.last_proxy_date, "")
+        self.assertEqual(user_cfg.info.proxy_times, 0)
+
+    def test_execution_session_check_and_obs_replay_visibility(self) -> None:
+        from auto_mas_core import Plugin
+
+        from maanikki_adapter import PLUGIN
+        from maanikki_adapter.plugin import execution_session_check
+
+        self.assertEqual(PLUGIN.wants, ("obs.save_replay",))
+        self.assertIs(PLUGIN.decl.execution_session_check, execution_session_check)
+
+        exe_dir = self.root / "exec_ok"
+        exe_dir.mkdir()
+        (exe_dir / "MaaNikki.exe").write_bytes(b"stub")
+        no_exe_dir = self.root / "exec_missing_bin"
+        no_exe_dir.mkdir()
+        valid_cfg = MaaNikkiConfig(info=MaaNikkiConfig.Info(install_dir=exe_dir))
+        missing_cfg = MaaNikkiConfig(info=MaaNikkiConfig.Info(install_dir=no_exe_dir))
+
+        ctx_child = types.SimpleNamespace(session=types.SimpleNamespace(kind="child_session"))
+        ctx_local = types.SimpleNamespace(session=types.SimpleNamespace(kind="local_user"))
+        ctx_main = types.SimpleNamespace(session=types.SimpleNamespace(kind="main"))
+
+        with mock.patch.object(sys, "platform", "win32"):
+            probe_ok = execution_session_check(valid_cfg, ctx_child)  # type: ignore[arg-type]
+            self.assertTrue(callable(probe_ok))
+            assert callable(probe_ok)
+            self.assertIsNone(probe_ok())
+
+            probe_local = execution_session_check(valid_cfg, ctx_local)  # type: ignore[arg-type]
+            self.assertTrue(callable(probe_local))
+            assert callable(probe_local)
+            self.assertIsNone(probe_local())
+
+            probe_missing = execution_session_check(missing_cfg, ctx_child)  # type: ignore[arg-type]
+            self.assertTrue(callable(probe_missing))
+            assert callable(probe_missing)
+            self.assertEqual(probe_missing(), "unsupported_config")
+
+            self.assertEqual(
+                execution_session_check(valid_cfg, ctx_main),  # type: ignore[arg-type]
+                "unsupported_config",
+            )
+
+        with mock.patch.object(sys, "platform", "linux"):
+            self.assertEqual(
+                execution_session_check(valid_cfg, ctx_child),  # type: ignore[arg-type]
+                "unsupported_config",
+            )
+
+        with mock.patch.object(Plugin.services, "get", return_value=object()):
+            self.assertIs(valid_cfg._failure_replay_visibility(), UiVisibility.SHOW)
+
+    async def test_game_management_discovery_options_and_trigger(self) -> None:
+        from uuid import uuid4
+
+        from auto_mas_core import Config, PluginError
+
+        from maanikki_adapter.api import fetch_game_options
+        from maanikki_adapter.config import GAME_DISCOVERY_AUTO
+
+        games_root = self.root / "custom_games"
+        nikki_dir = games_root / "InfinityNikkiBili Launcher"
+        nikki_dir.mkdir(parents=True)
+        launcher = nikki_dir / "launcher.exe"
+        launcher.write_bytes(b"stub")
+
+        maanikki_dir = games_root / "MaaNikki"
+        maanikki_dir.mkdir()
+        (maanikki_dir / "MaaNikki.exe").write_bytes(b"stub")
+        (maanikki_dir / "interface.json").write_text('{"name":"MaaNikki"}', encoding="utf-8")
+
+        direct_dir = self.root / "direct_mn"
+        direct_dir.mkdir()
+        direct_exe = direct_dir / "MaaNikki.exe"
+        direct_exe.write_bytes(b"stub")
+
+        empty_dir = self.root / "other_game"
+        empty_dir.mkdir()
+        empty_exe = empty_dir / "other.exe"
+        empty_exe.write_bytes(b"stub")
+
+        uid_sibling = uuid4()
+        uid_direct = uuid4()
+        uid_empty = uuid4()
+        fake_games = {
+            uid_sibling: types.SimpleNamespace(
+                info=types.SimpleNamespace(name="无限暖暖", path=launcher)
+            ),
+            uid_direct: types.SimpleNamespace(
+                info=types.SimpleNamespace(name="MaaNikki 直录", path=direct_exe)
+            ),
+            uid_empty: types.SimpleNamespace(
+                info=types.SimpleNamespace(name="其他游戏", path=empty_exe)
+            ),
+        }
+
+        out = await fetch_game_options(game_registry=fake_games)
+        self.assertEqual(out.data[0].value, GAME_DISCOVERY_AUTO)
+        values = [item.value for item in out.data]
+        self.assertIn(str(uid_sibling), values)
+        self.assertIn(str(uid_direct), values)
+        sibling_item = next(i for i in out.data if i.value == str(uid_sibling))
+        self.assertIn("无限暖暖", sibling_item.label)
+
+        # 1. Select sibling game entry -> resolves sibling MaaNikki directory
+        cfg_sibling = MaaNikkiConfig()
+        await cfg_sibling.activate()
+        cfg_sibling.action.discover_game_id = str(uid_sibling)
+        await cfg_sibling.commit()
+        with mock.patch.object(Config, "GameConfig", fake_games):
+            await cfg_sibling._discover_install()
+        self.assertEqual(cfg_sibling.info.install_dir, maanikki_dir)
+        self.assertIn("无限暖暖", cfg_sibling.action.last_action_result)
+
+        # 2. Select direct MaaNikki game entry -> resolves its own parent directory
+        cfg_direct = MaaNikkiConfig()
+        await cfg_direct.activate()
+        cfg_direct.action.discover_game_id = str(uid_direct)
+        await cfg_direct.commit()
+        with mock.patch.object(Config, "GameConfig", fake_games):
+            await cfg_direct._discover_install()
+        self.assertEqual(cfg_direct.info.install_dir, direct_dir)
+        self.assertIn("MaaNikki 直录", cfg_direct.action.last_action_result)
+
+        # 3. Select unrelated game entry -> raises PluginError loudly
+        cfg_empty = MaaNikkiConfig()
+        await cfg_empty.activate()
+        cfg_empty.action.discover_game_id = str(uid_empty)
+        await cfg_empty.commit()
+        with mock.patch.object(Config, "GameConfig", fake_games):
+            with self.assertRaises(PluginError):
+                await cfg_empty._discover_install()
+        self.assertIn("其他游戏", cfg_empty.action.last_action_result)
+
+        # 4. Auto mode ("-") picks up MaaNikki via MAS Game Management fallback roots
+        cfg_auto = MaaNikkiConfig()
+        await cfg_auto.activate()
+        with (
+            mock.patch.object(Config, "GameConfig", fake_games),
+            mock.patch(
+                "maanikki_adapter.session._default_discovery_candidates",
+                return_value=(),
+            ),
+        ):
+            await cfg_auto._discover_install()
+        self.assertEqual(cfg_auto.info.install_dir, maanikki_dir)
 
 
 if __name__ == "__main__":

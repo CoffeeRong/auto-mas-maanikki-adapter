@@ -12,10 +12,14 @@ from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, cast
+from urllib.parse import urlsplit
 
 PLUGIN_ID = "maanikki_adapter"
 SCRIPT_TYPE_KEY = "MaaNikki"
 SCHEMA_VERSION = 1
+RUN_REPORT_V2_SCHEMA_VERSION = 2
+SUPPORTED_RUN_REPORT_VERSIONS = frozenset({SCHEMA_VERSION, RUN_REPORT_V2_SCHEMA_VERSION})
+UPDATE_SCHEMA_VERSION = 1
 DEFAULT_EXE_NAME = "MaaNikki.exe"
 LOGGER_NAME = "MaaNikki 自动代理"
 UNSET_VALUE = "-"
@@ -30,6 +34,7 @@ IMAGE_MIME_BY_SUFFIX: dict[str, str] = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
 }
+_ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 
 _UNSUPPORTED_CLI_PATTERNS = (
     "unrecognized arguments",
@@ -76,6 +81,53 @@ class PartialFailurePolicy(StrEnum):
     WARN_AND_PASS = "warn_and_pass"
     FAIL = "fail"
     RETRY_ONCE = "retry_once"
+
+
+class RunTaskStatus(StrEnum):
+    """``RunReport v2`` 单个子任务终态。"""
+
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+    CANCELLED = "cancelled"
+
+
+class UpdateMode(StrEnum):
+    """托管级 MaaNikki 自动更新策略。"""
+
+    OFF = "off"
+    CHECK_ONLY = "check_only"
+    AUTO_APPLY = "auto_apply"
+
+
+class UpdateSource(StrEnum):
+    """MaaNikki 无头更新检查/下载来源。"""
+
+    AUTO = "auto"
+    GITHUB = "github"
+    MIRRORCHYAN = "mirrorchyan"
+
+
+class UpdateChannel(StrEnum):
+    """MaaNikki 更新频道。"""
+
+    STABLE = "stable"
+    BETA = "beta"
+
+
+class UpdateCheckStatus(StrEnum):
+    """``--check-update`` 输出状态。"""
+
+    UP_TO_DATE = "up_to_date"
+    UPDATE_AVAILABLE = "update_available"
+
+
+class UpdateApplyStatus(StrEnum):
+    """``--apply-update`` 输出状态。"""
+
+    UP_TO_DATE = "up_to_date"
+    UPDATED = "updated"
+    FAILED = "failed"
 
 
 OUTCOME_TO_EXIT_CODE: dict[RunOutcome, int] = {
@@ -181,13 +233,75 @@ def _require_str_tuple(
     return tuple(value)
 
 
-def _require_schema_version(data: Mapping[str, object], *, source: str) -> int:
+def _require_schema_version(
+    data: Mapping[str, object],
+    *,
+    source: str,
+    allowed: frozenset[int] = frozenset({SCHEMA_VERSION}),
+) -> int:
     version = _require_int(data, "schema_version", source=source)
-    if version != SCHEMA_VERSION:
+    if version not in allowed:
+        expected = " / ".join(str(item) for item in sorted(allowed))
         raise ContractError(
-            f"{source}.schema_version 不受支持: {version}（期望 {SCHEMA_VERSION}）"
+            f"{source}.schema_version 不受支持: {version}（期望 {expected}）"
         )
     return version
+
+
+def _require_bool(data: Mapping[str, object], key: str, *, source: str) -> bool:
+    value = data.get(key)
+    if type(value) is not bool:
+        raise ContractError(f"{source}.{key} 必须是布尔值")
+    return value
+
+
+def _require_non_negative_int(data: Mapping[str, object], key: str, *, source: str) -> int:
+    value = _require_int(data, key, source=source)
+    if value < 0:
+        raise ContractError(f"{source}.{key} 不能为负数: {value}")
+    return value
+
+
+def _require_optional_non_negative_int(
+    data: Mapping[str, object], key: str, *, source: str
+) -> int | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise ContractError(f"{source}.{key} 必须是非负整数或 null")
+    return value
+
+
+def _require_optional_str(
+    data: Mapping[str, object], key: str, *, source: str
+) -> str | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ContractError(f"{source}.{key} 必须是字符串或 null")
+    return value.strip() or None
+
+
+def _require_non_negative_float(
+    data: Mapping[str, object], key: str, *, source: str
+) -> float:
+    value = data.get(key)
+    if type(value) not in (int, float):
+        raise ContractError(f"{source}.{key} 必须是非负有限数值")
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0:
+        raise ContractError(f"{source}.{key} 必须是非负有限数值: {value}")
+    return number
+
+
+def _require_optional_non_negative_float(
+    data: Mapping[str, object], key: str, *, source: str
+) -> float | None:
+    if data.get(key) is None:
+        return None
+    return _require_non_negative_float(data, key, source=source)
 
 
 def _require_aware_datetime(
@@ -285,8 +399,160 @@ class FailedTask:
 
 
 @dataclass(frozen=True)
+class RunTaskSummary:
+    """``RunReport v2`` 中的单个子任务公开状态与耗时。"""
+
+    label: str
+    status: RunTaskStatus
+    duration_secs: float | None = None
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class RunMetrics:
+    """``RunReport v2`` 公开运行统计指标（不含 UID/账号键等私有信息）。"""
+
+    is_day_summary: bool
+    entry_count: int
+    energy_spent: int
+    energy_remaining: int | None
+    zhaoxi_score: int | None
+    xinghai_score: int | None
+    realm_runs: int
+    combat_runs: int
+    bling_gained: int
+    starlight_crystals_gained: int
+    particles_gained: int
+    realm_materials_gained: int
+    combat_materials_gained: int
+    open_world_pickups: int
+
+    @classmethod
+    def from_mapping(
+        cls, data: Mapping[str, object], *, source: str
+    ) -> RunMetrics:
+        """严格校验并构造 ``RunMetrics``。"""
+        return cls(
+            is_day_summary=_require_bool(data, "is_day_summary", source=source),
+            entry_count=_require_non_negative_int(data, "entry_count", source=source),
+            energy_spent=_require_non_negative_int(data, "energy_spent", source=source),
+            energy_remaining=_require_optional_non_negative_int(
+                data, "energy_remaining", source=source
+            ),
+            zhaoxi_score=_require_optional_non_negative_int(
+                data, "zhaoxi_score", source=source
+            ),
+            xinghai_score=_require_optional_non_negative_int(
+                data, "xinghai_score", source=source
+            ),
+            realm_runs=_require_non_negative_int(data, "realm_runs", source=source),
+            combat_runs=_require_non_negative_int(data, "combat_runs", source=source),
+            bling_gained=_require_non_negative_int(data, "bling_gained", source=source),
+            starlight_crystals_gained=_require_non_negative_int(
+                data, "starlight_crystals_gained", source=source
+            ),
+            particles_gained=_require_non_negative_int(
+                data, "particles_gained", source=source
+            ),
+            realm_materials_gained=_require_non_negative_int(
+                data, "realm_materials_gained", source=source
+            ),
+            combat_materials_gained=_require_non_negative_int(
+                data, "combat_materials_gained", source=source
+            ),
+            open_world_pickups=_require_non_negative_int(
+                data, "open_world_pickups", source=source
+            ),
+        )
+
+
+def format_duration_cn(seconds: float) -> str:
+    """将非负秒数格式化为可读中文耗时文本。"""
+    rounded = max(0, int(round(seconds)))
+    hours, rem = divmod(rounded, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}小时{minutes}分{secs}秒"
+    if minutes > 0:
+        return f"{minutes}分{secs}秒"
+    if rounded == 0 and seconds > 0:
+        return f"{seconds:.1f}秒"
+    return f"{secs}秒"
+
+
+def _parse_task_summaries(
+    raw_tasks: object, *, source: str
+) -> tuple[RunTaskSummary, ...]:
+    if not isinstance(raw_tasks, list):
+        raise ContractError(f"{source}.tasks 必须是数组")
+    parsed: list[RunTaskSummary] = []
+    for idx, item in enumerate(raw_tasks):
+        item_source = f"{source}.tasks[{idx}]"
+        item_map = _require_mapping(item, source=item_source)
+        raw_status = _require_str(item_map, "status", source=item_source)
+        try:
+            status = RunTaskStatus(raw_status)
+        except ValueError as exc:
+            raise ContractError(f"{item_source}.status 非法: {raw_status}") from exc
+        parsed.append(
+            RunTaskSummary(
+                label=_require_str(item_map, "label", source=item_source),
+                status=status,
+                duration_secs=_require_optional_non_negative_float(
+                    item_map, "duration_secs", source=item_source
+                ),
+                detail=_require_optional_str(item_map, "detail", source=item_source),
+            )
+        )
+    return tuple(parsed)
+
+
+def _format_metrics_lines(metrics: RunMetrics) -> tuple[str, ...]:
+    prefix = "（当日汇总）" if metrics.is_day_summary else ""
+    lines: list[str] = []
+    score_parts: list[str] = []
+    if metrics.zhaoxi_score is not None:
+        score_parts.append(f"朝夕心愿 {metrics.zhaoxi_score}/500")
+    if metrics.xinghai_score is not None:
+        score_parts.append(f"星海日常 {metrics.xinghai_score}/500")
+    if score_parts:
+        lines.append(f"🎯 {prefix}{' · '.join(score_parts)}")
+
+    energy_parts: list[str] = []
+    if metrics.energy_spent > 0 or metrics.realm_runs > 0 or metrics.combat_runs > 0:
+        runs_note: list[str] = []
+        if metrics.realm_runs > 0:
+            runs_note.append(f"幻境 {metrics.realm_runs} 次")
+        if metrics.combat_runs > 0:
+            runs_note.append(f"战斗 {metrics.combat_runs} 次")
+        suffix = f"（{' / '.join(runs_note)}）" if runs_note else ""
+        energy_parts.append(f"消耗 {metrics.energy_spent:,}{suffix}")
+    if metrics.energy_remaining is not None:
+        energy_parts.append(f"剩余 {metrics.energy_remaining:,}")
+    if energy_parts:
+        lines.append(f"⚡ {prefix}活跃能量：{' · '.join(energy_parts)}")
+
+    yield_parts: list[str] = []
+    if metrics.bling_gained > 0:
+        yield_parts.append(f"噗灵 +{metrics.bling_gained:,}")
+    if metrics.starlight_crystals_gained > 0:
+        yield_parts.append(f"星光结晶 +{metrics.starlight_crystals_gained:,}")
+    if metrics.particles_gained > 0:
+        yield_parts.append(f"闪光粒子 +{metrics.particles_gained:,}")
+    if metrics.realm_materials_gained > 0:
+        yield_parts.append(f"幻境材料 +{metrics.realm_materials_gained:,}")
+    if metrics.combat_materials_gained > 0:
+        yield_parts.append(f"战斗材料 +{metrics.combat_materials_gained:,}")
+    if metrics.open_world_pickups > 0:
+        yield_parts.append(f"采集 +{metrics.open_world_pickups:,}")
+    if yield_parts:
+        lines.append(f"🎁 {prefix}{' · '.join(yield_parts)}")
+    return tuple(lines)
+
+
+@dataclass(frozen=True)
 class RunReport:
-    """``--run-report`` 冻结契约（``RunReport v1``）。"""
+    """``--run-report`` 冻结契约（兼容 ``RunReport v1`` 与 ``RunReport v2``）。"""
 
     schema_version: int
     outcome: RunOutcome
@@ -299,11 +565,88 @@ class RunReport:
     highlights: tuple[str, ...]
     failed_tasks: tuple[FailedTask, ...]
     diagnostics_dir: str | None
+    duration_secs: float | None = None
+    metrics: RunMetrics | None = None
+    tasks: tuple[RunTaskSummary, ...] = ()
 
     @property
     def has_giant_meteor(self) -> bool:
         """本轮是否命中巨型陨星高亮。"""
         return HIGHLIGHT_GIANT_METEOR in self.highlights
+
+    def task_status_counts(self) -> dict[str, int]:
+        """按子任务状态统计计数。"""
+        counts = {
+            RunTaskStatus.SUCCEEDED.value: 0,
+            RunTaskStatus.FAILED.value: 0,
+            RunTaskStatus.SKIPPED.value: 0,
+            RunTaskStatus.CANCELLED.value: 0,
+        }
+        for task in self.tasks:
+            counts[task.status.value] += 1
+        return counts
+
+    def to_history_data(self) -> dict[str, dict[str, object]]:
+        """生成符合 AUTO-MAS ``HistoryWrite.data`` 约束的统计字典（零私有账本数据）。"""
+        data: dict[str, dict[str, object]] = {
+            "report_schema_version": {
+                "kind": "snapshot",
+                "value": self.schema_version,
+            }
+        }
+        if self.duration_secs is not None:
+            data["duration_secs"] = {
+                "kind": "counter",
+                "value": round(self.duration_secs, 2),
+            }
+        if self.highlights:
+            data["highlights"] = {
+                "kind": "snapshot",
+                "value": list(self.highlights),
+            }
+        if self.metrics is not None:
+            metrics = self.metrics
+            data["is_day_summary"] = {
+                "kind": "snapshot",
+                "value": metrics.is_day_summary,
+            }
+            for key, val in (
+                ("energy_spent", metrics.energy_spent),
+                ("realm_runs", metrics.realm_runs),
+                ("combat_runs", metrics.combat_runs),
+                ("bling_gained", metrics.bling_gained),
+                ("starlight_crystals_gained", metrics.starlight_crystals_gained),
+                ("particles_gained", metrics.particles_gained),
+                ("realm_materials_gained", metrics.realm_materials_gained),
+                ("combat_materials_gained", metrics.combat_materials_gained),
+                ("open_world_pickups", metrics.open_world_pickups),
+            ):
+                data[key] = {"kind": "counter", "value": val}
+            for key, opt_val in (
+                ("energy_remaining", metrics.energy_remaining),
+                ("zhaoxi_score", metrics.zhaoxi_score),
+                ("xinghai_score", metrics.xinghai_score),
+            ):
+                if opt_val is not None:
+                    data[key] = {"kind": "snapshot", "value": opt_val}
+        if self.tasks:
+            data["task_counts"] = {
+                "kind": "counter",
+                "value": self.task_status_counts(),
+            }
+            data["task_summaries"] = {
+                "kind": "snapshot",
+                "value": [
+                    {
+                        "label": task.label,
+                        "status": task.status.value,
+                        "duration_secs": task.duration_secs,
+                        "detail": task.detail,
+                    }
+                    for task in self.tasks
+                ],
+            }
+        return data
 
     def to_history_status(self) -> HistoryStatusValue:
         """将运行结果映射为 AUTO-MAS 历史记录状态。"""
@@ -322,7 +665,29 @@ class RunReport:
 
     def to_notification_details(self) -> tuple[str, ...]:
         """提取适合通知正文与调度台摘要展示的结构化要点行。"""
-        details: list[str] = [f"📋 {line}" for line in self.summary_lines if line.strip()]
+        details: list[str] = []
+        if self.metrics is not None:
+            metric_lines = _format_metrics_lines(self.metrics)
+            if metric_lines:
+                details.extend(metric_lines)
+            else:
+                details.extend(
+                    f"📋 {line}" for line in self.summary_lines if line.strip()
+                )
+        else:
+            details.extend(f"📋 {line}" for line in self.summary_lines if line.strip())
+        if self.duration_secs is not None:
+            details.append(f"⏱ 耗时：{format_duration_cn(self.duration_secs)}")
+        if self.tasks:
+            counts = self.task_status_counts()
+            parts = [f"完成 {counts['succeeded']}"]
+            if counts["failed"]:
+                parts.append(f"失败 {counts['failed']}")
+            if counts["skipped"]:
+                parts.append(f"跳过 {counts['skipped']}")
+            if counts["cancelled"]:
+                parts.append(f"取消 {counts['cancelled']}")
+            details.append(f"✅ 子任务：{' / '.join(parts)}")
         for item in self.highlights:
             label = HIGHLIGHT_LABELS.get(item, item)
             details.append(f"🌟 {label}")
@@ -334,13 +699,30 @@ class RunReport:
     def to_log_lines(self) -> list[str]:
         """将运行报告格式化为可读的中文摘要行列表。"""
         lines = [
-            f"运行结果：{self.outcome.value}（退出码 {self.exit_code}）",
+            f"运行结果：{self.outcome.value}（退出码 {self.exit_code}，schema v{self.schema_version}）",
             f"实例：{self.instance_name}",
             f"说明：{self.message}",
         ]
-        if self.summary_lines:
+        if self.duration_secs is not None:
+            lines.append(f"耗时：{format_duration_cn(self.duration_secs)}")
+        if self.metrics is not None:
+            metric_lines = _format_metrics_lines(self.metrics)
+            if metric_lines:
+                lines.append("统计：")
+                lines.extend(f"  - {line}" for line in metric_lines)
+        elif self.summary_lines:
             lines.append("摘要：")
             lines.extend(f"  - {line}" for line in self.summary_lines)
+        if self.tasks:
+            lines.append("子任务明细：")
+            for task in self.tasks:
+                dur = (
+                    f"（{format_duration_cn(task.duration_secs)}）"
+                    if task.duration_secs is not None
+                    else ""
+                )
+                extra = f" - {task.detail}" if task.detail else ""
+                lines.append(f"  - [{task.status.value}] {task.label}{dur}{extra}")
         if self.highlights:
             labels = [HIGHLIGHT_LABELS.get(item, item) for item in self.highlights]
             lines.append(f"亮点：{'、'.join(labels)}")
@@ -357,9 +739,11 @@ class RunReport:
     def from_json(
         cls, raw: str | bytes, *, source: str = "<run-report>"
     ) -> RunReport:
-        """严格解析运行报告 JSON 并核对退出码一致性。"""
+        """严格解析运行报告 JSON（兼容 v1 与 v2）并核对退出码一致性。"""
         data = _require_mapping(parse_strict_json(raw, source=source), source=source)
-        version = _require_schema_version(data, source=source)
+        version = _require_schema_version(
+            data, source=source, allowed=SUPPORTED_RUN_REPORT_VERSIONS
+        )
         raw_outcome = _require_str(data, "outcome", source=source)
         try:
             outcome = RunOutcome(raw_outcome)
@@ -398,12 +782,37 @@ class RunReport:
                     ),
                 )
             )
-        raw_diag = data.get("diagnostics_dir")
-        if raw_diag is not None and not isinstance(raw_diag, str):
-            raise ContractError(f"{source}.diagnostics_dir 必须是字符串或 null")
-        diagnostics_dir = (
-            raw_diag.strip() or None if isinstance(raw_diag, str) else None
+        diagnostics_dir = _require_optional_str(
+            data, "diagnostics_dir", source=source
         )
+
+        duration_secs: float | None = None
+        metrics: RunMetrics | None = None
+        tasks: tuple[RunTaskSummary, ...] = ()
+        if version == RUN_REPORT_V2_SCHEMA_VERSION:
+            duration_secs = _require_non_negative_float(
+                data, "duration_secs", source=source
+            )
+            raw_metrics = data.get("metrics")
+            if raw_metrics is not None:
+                metrics = RunMetrics.from_mapping(
+                    _require_mapping(raw_metrics, source=f"{source}.metrics"),
+                    source=f"{source}.metrics",
+                )
+            tasks = _parse_task_summaries(data.get("tasks"), source=source)
+        else:
+            if "duration_secs" in data and data["duration_secs"] is not None:
+                duration_secs = _require_non_negative_float(
+                    data, "duration_secs", source=source
+                )
+            if "metrics" in data and data["metrics"] is not None:
+                metrics = RunMetrics.from_mapping(
+                    _require_mapping(data["metrics"], source=f"{source}.metrics"),
+                    source=f"{source}.metrics",
+                )
+            if "tasks" in data and data["tasks"] is not None:
+                tasks = _parse_task_summaries(data["tasks"], source=source)
+
         return cls(
             schema_version=version,
             outcome=outcome,
@@ -416,6 +825,9 @@ class RunReport:
             highlights=highlights,
             failed_tasks=tuple(failed_tasks),
             diagnostics_dir=diagnostics_dir,
+            duration_secs=duration_secs,
+            metrics=metrics,
+            tasks=tasks,
         )
 
     @classmethod
@@ -429,6 +841,140 @@ class RunReport:
 
 
 @dataclass(frozen=True)
+class UpdateCheckResult:
+    """``--check-update`` 公开输出契约（``UpdateCheckResult v1``）。"""
+
+    schema_version: int
+    status: UpdateCheckStatus
+    current_version: str
+    latest_version: str
+    has_update: bool
+    source: str | None
+    channel: str
+    update_type: str | None
+    asset_name: str | None
+    asset_size: int | None
+    sha256: str | None
+    download_url: str | None
+    release_note: str
+    error_code: int | None = None
+    error_message: str | None = None
+
+    @classmethod
+    def from_json(
+        cls, raw: str | bytes, *, source: str = "--check-update stdout"
+    ) -> UpdateCheckResult:
+        """严格解析 ``--check-update`` JSON 响应。"""
+        data = _require_mapping(parse_strict_json(raw, source=source), source=source)
+        version = _require_schema_version(
+            data, source=source, allowed=frozenset({UPDATE_SCHEMA_VERSION})
+        )
+        raw_status = _require_str(data, "status", source=source)
+        try:
+            status = UpdateCheckStatus(raw_status)
+        except ValueError as exc:
+            raise ContractError(f"{source}.status 非法: {raw_status}") from exc
+        has_update = _require_bool(data, "has_update", source=source)
+        expected_status = (
+            UpdateCheckStatus.UPDATE_AVAILABLE
+            if has_update
+            else UpdateCheckStatus.UP_TO_DATE
+        )
+        if status is not expected_status:
+            raise ContractError(
+                f"{source}.status 与 has_update 不一致: {status.value} vs {has_update}"
+            )
+        raw_error_code = data.get("error_code")
+        if raw_error_code is not None and type(raw_error_code) is not int:
+            raise ContractError(f"{source}.error_code 必须是整数或 null")
+        return cls(
+            schema_version=version,
+            status=status,
+            current_version=_require_str(data, "current_version", source=source),
+            latest_version=_require_str(data, "latest_version", source=source),
+            has_update=has_update,
+            source=_require_optional_str(data, "source", source=source),
+            channel=_require_str(data, "channel", source=source),
+            update_type=_require_optional_str(data, "update_type", source=source),
+            asset_name=_require_optional_str(data, "asset_name", source=source),
+            asset_size=_require_optional_non_negative_int(
+                data, "asset_size", source=source
+            ),
+            sha256=_require_optional_str(data, "sha256", source=source),
+            download_url=_require_optional_str(data, "download_url", source=source),
+            release_note=_require_str(
+                data, "release_note", source=source, allow_empty=True
+            ),
+            error_code=raw_error_code,
+            error_message=_require_optional_str(
+                data, "error_message", source=source
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class UpdateApplyResult:
+    """``--apply-update`` 公开输出契约（``UpdateApplyResult v1``）。"""
+
+    schema_version: int
+    status: UpdateApplyStatus
+    current_version: str
+    previous_version: str
+    target_version: str | None
+    source: str | None
+    channel: str
+    update_type: str | None
+    restart_required: bool
+    message: str
+
+    def expected_exit_code(self) -> int:
+        """返回与当前状态匹配的冻结退出码。"""
+        if self.status is UpdateApplyStatus.UP_TO_DATE:
+            return 0
+        if self.status is UpdateApplyStatus.UPDATED:
+            return 10 if self.restart_required else 0
+        return 1
+
+    @classmethod
+    def from_json(
+        cls, raw: str | bytes, *, source: str = "--apply-update stdout"
+    ) -> UpdateApplyResult:
+        """严格解析 ``--apply-update`` JSON 响应。"""
+        data = _require_mapping(parse_strict_json(raw, source=source), source=source)
+        version = _require_schema_version(
+            data, source=source, allowed=frozenset({UPDATE_SCHEMA_VERSION})
+        )
+        raw_status = _require_str(data, "status", source=source)
+        try:
+            status = UpdateApplyStatus(raw_status)
+        except ValueError as exc:
+            raise ContractError(f"{source}.status 非法: {raw_status}") from exc
+        return cls(
+            schema_version=version,
+            status=status,
+            current_version=_require_str(data, "current_version", source=source),
+            previous_version=_require_str(data, "previous_version", source=source),
+            target_version=_require_optional_str(
+                data, "target_version", source=source
+            ),
+            source=_require_optional_str(data, "source", source=source),
+            channel=_require_str(data, "channel", source=source),
+            update_type=_require_optional_str(data, "update_type", source=source),
+            restart_required=_require_bool(data, "restart_required", source=source),
+            message=_require_str(data, "message", source=source, allow_empty=True),
+        )
+
+
+@dataclass(frozen=True)
+class TaskProgressItem:
+    """``GET /api/maa/state`` 中 ``task_run_state`` 的单个子任务进度项。"""
+
+    task_id: str
+    status: str
+    order: int
+
+
+@dataclass(frozen=True)
 class InstanceRuntimeState:
     """``GET /api/maa/state`` 中目标实例的运行时快照。"""
 
@@ -438,6 +984,8 @@ class InstanceRuntimeState:
     resource_loaded: bool
     tasker_inited: bool
     progress_signature: str
+    overall_status: str | None = None
+    task_items: tuple[TaskProgressItem, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -477,6 +1025,65 @@ def parse_instance_list(raw: str | bytes) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _parse_task_run_state(
+    raw_state: object, *, source: str
+) -> tuple[str | None, tuple[TaskProgressItem, ...]]:
+    """从 ``task_run_state`` 提取整体状态与保序子任务进度列表。"""
+    if raw_state is None:
+        return None, ()
+    state = _require_mapping(raw_state, source=source)
+    raw_overall = state.get("overall_status")
+    if raw_overall is not None and not isinstance(raw_overall, str):
+        raise ContractError(f"{source}.overall_status 必须是字符串或 null")
+    overall_status = raw_overall.strip() or None if isinstance(raw_overall, str) else None
+
+    raw_statuses = state.get("statuses")
+    statuses: dict[str, str] = {}
+    if raw_statuses is not None:
+        status_map = _require_mapping(raw_statuses, source=f"{source}.statuses")
+        for key, value in status_map.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise ContractError(f"{source}.statuses 键值必须均为字符串")
+            cleaned_key = key.strip()
+            if cleaned_key:
+                statuses[cleaned_key] = value.strip().lower() or "idle"
+
+    mappings: dict[str, str] = {}
+    raw_mappings = state.get("mappings")
+    if raw_mappings is not None:
+        mapping_obj = _require_mapping(raw_mappings, source=f"{source}.mappings")
+        for key, value in mapping_obj.items():
+            if isinstance(value, str) and value.strip():
+                mappings[str(key)] = value.strip()
+
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+    raw_pending = state.get("pending_task_ids")
+    if raw_pending is not None:
+        if not isinstance(raw_pending, list):
+            raise ContractError(f"{source}.pending_task_ids 必须是数组")
+        for item in raw_pending:
+            mapped = mappings.get(str(item))
+            if mapped and mapped not in seen:
+                seen.add(mapped)
+                ordered_ids.append(mapped)
+
+    for task_id in sorted(statuses):
+        if task_id not in seen:
+            seen.add(task_id)
+            ordered_ids.append(task_id)
+
+    items = tuple(
+        TaskProgressItem(
+            task_id=task_id,
+            status=statuses.get(task_id, "pending"),
+            order=index,
+        )
+        for index, task_id in enumerate(ordered_ids, start=1)
+    )
+    return overall_status, items
+
+
 def parse_maa_state(
     raw: str | bytes, *, instance_id: str
 ) -> InstanceRuntimeState | None:
@@ -493,6 +1100,10 @@ def parse_maa_state(
         return None
     entry = _require_mapping(entry_raw, source=f"{STATE_PATH}.instances[{instance_id}]")
     task_run_state = entry.get("task_run_state")
+    overall_status, task_items = _parse_task_run_state(
+        task_run_state,
+        source=f"{STATE_PATH}.instances[{instance_id}].task_run_state",
+    )
     signature = json.dumps(
         {
             "is_running": entry.get("is_running"),
@@ -511,6 +1122,8 @@ def parse_maa_state(
         resource_loaded=bool(entry.get("resource_loaded")),
         tasker_inited=bool(entry.get("tasker_inited")),
         progress_signature=signature,
+        overall_status=overall_status,
+        task_items=task_items,
     )
 
 
@@ -568,11 +1181,14 @@ def build_autostart_args(
     instance_name: str,
     control_file: Path,
     run_report: Path,
+    report_version: int = RUN_REPORT_V2_SCHEMA_VERSION,
 ) -> tuple[str, ...]:
-    """构造 MaaNikki 自动运行 CLI 参数。"""
+    """构造 MaaNikki 自动运行 CLI 参数（默认协商 ``RunReport v2``，兼容旧版回落 v1）。"""
     if not instance_name.strip():
         raise ContractError("实例名称不能为空")
-    return (
+    if report_version not in SUPPORTED_RUN_REPORT_VERSIONS:
+        raise ContractError(f"不支持的运行报告版本: {report_version}")
+    args = [
         "--autostart",
         "--instance",
         instance_name,
@@ -581,7 +1197,55 @@ def build_autostart_args(
         str(control_file),
         "--run-report",
         str(run_report),
+    ]
+    if report_version != SCHEMA_VERSION:
+        args.extend(["--run-report-version", str(report_version)])
+    return tuple(args)
+
+
+def build_check_update_args(
+    *,
+    source: UpdateSource = UpdateSource.AUTO,
+    channel: UpdateChannel = UpdateChannel.STABLE,
+) -> tuple[str, ...]:
+    """构造无头 ``--check-update`` CLI 参数（绝不携带凭据）。"""
+    return (
+        "--check-update",
+        "--update-source",
+        source.value,
+        "--update-channel",
+        channel.value,
     )
+
+
+def build_apply_update_args(
+    *,
+    source: UpdateSource = UpdateSource.AUTO,
+    channel: UpdateChannel = UpdateChannel.STABLE,
+) -> tuple[str, ...]:
+    """构造无头 ``--apply-update`` CLI 参数（绝不携带凭据）。"""
+    return (
+        "--apply-update",
+        "--update-source",
+        source.value,
+        "--update-channel",
+        channel.value,
+    )
+
+
+def validate_proxy_url_or_empty(value: str) -> str:
+    """校验更新代理 URL 为空或合法 http/https/socks5 地址。"""
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("更新代理 URL 不能包含空白或控制字符")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in _ALLOWED_PROXY_SCHEMES or not parsed.hostname:
+        raise ValueError(
+            "更新代理 URL 必须以 http://、https://、socks5:// 或 socks5h:// 开头并包含主机名"
+        )
+    return cleaned
 
 
 def build_list_instances_args() -> tuple[str, ...]:

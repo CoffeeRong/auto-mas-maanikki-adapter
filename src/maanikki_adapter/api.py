@@ -1,4 +1,4 @@
-"""L3：插件私有 HTTP 网关（动态实例下拉 ``GET /options/instances``）。"""
+"""L3：插件私有 HTTP 网关（动态实例下拉 ``GET /options/instances`` 与游戏管理下拉 ``GET /options/games``）。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,11 @@ from auto_mas_core import Config
 from auto_mas_core.host.models_schema import ComboBoxItem, ComboBoxOut
 from auto_mas_core.utils import get_logger
 
-from .config import MaaNikkiConfig
+from .config import (
+    GAME_DISCOVERY_AUTO,
+    MaaNikkiConfig,
+    collect_game_entry_paths,
+)
 from .contract import LOGGER_NAME
 from .session import SessionError, list_instances, validate_installation
 
@@ -117,3 +121,30 @@ async def fetch_instance_options(
     return ComboBoxOut(
         data=[ComboBoxItem(label=name, value=name) for name in names]
     )
+
+
+async def fetch_game_options(
+    *,
+    game_registry: object | None = None,
+) -> ComboBoxOut:
+    """响应 ``GET /api/plugin/maanikki_adapter/options/games``，列出 MAS 游戏管理条目。"""
+    items: list[ComboBoxItem] = [
+        ComboBoxItem(
+            label="自动扫描常见目录与游戏管理",
+            value=GAME_DISCOVERY_AUTO,
+        )
+    ]
+    registry = (
+        game_registry
+        if game_registry is not None
+        else getattr(Config, "GameConfig", None)
+    )
+    items_fn = getattr(registry, "items", None) if registry is not None else None
+    if callable(items_fn):
+        for uid, entry in items_fn():
+            info = getattr(entry, "info", None)
+            name = str(getattr(info, "name", "") or uid)
+            paths = collect_game_entry_paths(entry)
+            label = f"{name} ({paths[0]})" if paths else name
+            items.append(ComboBoxItem(label=label, value=str(uid)))
+    return ComboBoxOut(data=items)

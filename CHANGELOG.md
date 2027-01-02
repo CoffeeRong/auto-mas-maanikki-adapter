@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### 新增
+- **快速定位与环境检查（含 MAS 游戏管理联动）**：托管配置新增「快速定位与环境检查」分组与 `GET /options/games` 动态下拉，支持按常见目录自动查找或指定 MAS「游戏管理」条目（直录目录或同级 `MaaNikki` 目录）一键填充安装路径，并提供「检查环境与实例」自检按钮；账号配置新增「重置今日运行次数」快捷按钮。
+- **托管自动更新对接（三 1）**：新增独立可折叠「自动更新设置」分组与 [updater.py](src/maanikki_adapter/updater.py)，支持在自动代理启动前执行 `--check-update` / `--apply-update`（凭据加密存储且仅经环境变量传递），并在命中退出码 `10` 免费重拉前自动衔接更新应用。
+- **`RunReport v2` 与结构化历史统计（三 3 / 一 2）**：`RunReport` 兼容 `schema_version` `1 / 2`（向旧版 MaaNikki 平滑兼容），托管日报头部新增跨账号耗体、产出、巨型陨星与耗时汇总；历史归档 `HistoryWrite.data` 写入符合宿主 `HistoryStatistic` 契约的结构化指标。
+- **实时任务进度树（`LogAnalysis`）**：运行期解析 `/api/maa/state` 任务进度并实时推送至宿主 `publish_log_analysis`，终态结算自动收口（`complete` / `timeout` / `worker_error`）。
+- **OBS 失败回放联动**：声明 `wants = ("obs.save_replay",)`，启用 OBS 回放插件时自动展示开关，异常或部分失败且非子会话 worker 时自动保存回放视频并附带进历史记录。
+- **后台执行会话支持**：开放 `execution_session.target`（置于可折叠「运行环境与后台桌面」分区）并实现 `execution_session_check`，支持 Windows `child_session` / `local_user` 后台隔离运行。
+- **通知降噪与巨型陨星提醒**：账号通知新增「仅出错时发送通知」与「发现巨型陨星时立即提醒」（附带 `🌟 巨型陨星提醒 | ` 标题前缀）。
+- **超大失败截图自动压缩转码**：失败诊断截图超过 `2 MiB` 时使用 Pillow 渐进缩放并转码 JPEG，避免高清截图被直接丢弃。
+
+### 优化与重构
+- **页面编排与三语用户文案润色**：通过 `DeclarativeBlock` 与 `UiSection` 重新编排托管页 24 格布局与分组顺序，修复 `execution_session` / `target` 裸露英文，全面润色 `zh-CN` / `en-US` / `ja-JP` 三语词表（各 `109` 键严格对齐）。
+- **模块解耦与 CI 巡检**：拆分独立 L3 模块 `reporting.py` 保持单向 DAG 并通过 `deslop-please --lang python` 零告警校验；`.github/workflows/compliance.yml` 增加每周定时合规巡检，CI/Release 测试补充 Pillow。
+
 ## [0.1.0b4] - 2026-12-31
 
 ### 新增

@@ -2,18 +2,30 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from pathlib import Path
+from typing import Annotated, ClassVar, Literal
+from uuid import UUID
 
 from auto_mas_core import (
+    Config,
     ConfigCollection,
+    ConfigGroup,
+    DeclarativeBlock,
     FilePath,
     FolderPath,
+    Plugin,
+    PluginError,
     ScriptEntry,
     TagItem,
+    Trigger,
+    UiSection,
     UiVisibility,
     UserEntry,
     collection,
+    encrypted,
     select,
+    trigger,
+    trigger_field,
     ui,
     ui_visibility,
     virtual_field,
@@ -23,10 +35,24 @@ from pydantic import BeforeValidator, Field, field_validator
 from .contract import (
     DEFAULT_EXE_NAME,
     PartialFailurePolicy,
+    UpdateChannel,
+    UpdateMode,
+    UpdateSource,
     validate_iso_date_or_empty,
+    validate_proxy_url_or_empty,
+)
+from .session import (
+    SessionError,
+    check_installation_hints,
+    discover_installation,
+    expand_discovery_roots_from_paths,
+    list_instances,
+    validate_installation,
 )
 
 DIRECT_MODE: Literal["native"] = "native"
+GAME_DISCOVERY_AUTO = "-"
+_GAME_PATH_FIELDS = ("working_directory", "path", "launch_path", "launcher_path")
 
 _DIRECT_MODE_ALIASES = frozenset(
     {
@@ -64,6 +90,60 @@ def _validate_exe_filename(value: str) -> str:
     if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
         raise ValueError(f"可执行文件名不能包含路径分隔符或相对跳转: {value!r}")
     return cleaned
+
+
+def collect_game_entry_paths(entry: object) -> tuple[Path, ...]:
+    """从 MAS 游戏管理条目中安全提取已配置的目录或可执行文件路径。"""
+    info = getattr(entry, "info", None)
+    if info is None:
+        return ()
+    paths: list[Path] = []
+    for field_name in _GAME_PATH_FIELDS:
+        raw = getattr(info, field_name, None)
+        if isinstance(raw, Path):
+            paths.append(raw)
+        elif isinstance(raw, str) and raw.strip():
+            paths.append(Path(raw.strip()))
+    return tuple(paths)
+
+
+def resolve_game_discovery_roots(
+    *,
+    game_entry_id: str,
+    game_registry: object | None = None,
+) -> tuple[str | None, tuple[Path, ...]]:
+    """根据探测来源解析候选根目录集合（未指定时聚合全部游戏管理条目作为辅助候选）。"""
+    registry = (
+        game_registry
+        if game_registry is not None
+        else getattr(Config, "GameConfig", None)
+    )
+    cleaned = game_entry_id.strip()
+    if not cleaned or cleaned == GAME_DISCOVERY_AUTO:
+        if registry is None:
+            return None, ()
+        values_fn = getattr(registry, "values", None)
+        if not callable(values_fn):
+            return None, ()
+        all_paths: list[Path] = []
+        for entry in values_fn():
+            all_paths.extend(collect_game_entry_paths(entry))
+        return None, expand_discovery_roots_from_paths(all_paths)
+
+    try:
+        target_uid = UUID(cleaned)
+    except ValueError as exc:
+        raise SessionError(f"所选 MAS 游戏管理条目 ID 非法：{game_entry_id!r}") from exc
+
+    getter = getattr(registry, "get", None) if registry is not None else None
+    entry = getter(target_uid) if callable(getter) else None
+    if entry is None:
+        raise SessionError("所选 MAS 游戏管理条目不存在或已删除，请重新选择")
+    info = getattr(entry, "info", None)
+    display_name = str(getattr(info, "name", "") or target_uid)
+    return display_name, expand_discovery_roots_from_paths(
+        collect_game_entry_paths(entry)
+    )
 
 
 class MaaNikkiUserConfig(UserEntry):
@@ -120,6 +200,14 @@ class MaaNikkiUserConfig(UserEntry):
             if self.info.if_script_after_task
             else UiVisibility.DISABLE
         )
+
+    @ui_visibility("notify.only_on_failure")
+    def _only_on_failure_visibility(self) -> UiVisibility:
+        return UiVisibility.SHOW if self.notify.enabled else UiVisibility.DISABLE
+
+    @ui_visibility("notify.notify_on_giant_meteor")
+    def _giant_meteor_notify_visibility(self) -> UiVisibility:
+        return UiVisibility.SHOW if self.notify.enabled else UiVisibility.DISABLE
 
     class Info(UserEntry.Info):
         mode: Annotated[
@@ -183,7 +271,32 @@ class MaaNikkiUserConfig(UserEntry):
         def _check_last_proxy_date(cls, value: str) -> str:
             return validate_iso_date_or_empty(value)
 
+    class Notify(UserEntry.Notify):
+        only_on_failure: Annotated[bool, ui(span=12)] = Field(
+            default=False,
+            description="仅在运行异常或部分失败时推送账号通知",
+        )
+        notify_on_giant_meteor: Annotated[bool, ui(span=12)] = Field(
+            default=True,
+            description="命中巨型陨星时强制推送账号高亮提醒",
+        )
+
+    class Action(ConfigGroup):
+        reset_daily_proxy: Trigger = trigger(
+            timeout=15,
+            description="清空当日已代理次数，允许今天再次执行自动代理",
+        )
+
     info: Info = Field(default_factory=Info, description="用户信息")
+    notify: Notify = Field(default_factory=Notify, description="用户通知")
+    action: Action = Field(default_factory=Action, description="快捷操作")
+
+    @trigger_field("action.reset_daily_proxy")
+    async def _reset_daily_proxy(self) -> None:
+        """清空账号当日代理次数，方便当天临时手动补跑。"""
+        self.info.last_proxy_date = ""
+        self.info.proxy_times = 0
+        await self.commit()
 
     @virtual_field("info.tags")
     def compute_tags(self) -> list[TagItem]:
@@ -224,7 +337,16 @@ class MaaNikkiUserConfig(UserEntry):
 
 
 class MaaNikkiConfig(ScriptEntry):
-    """MaaNikki 托管配置：纯声明式运行参数与隐藏游戏绑定。"""
+    """MaaNikki 托管配置：纯声明式分组编排与隐藏游戏绑定。"""
+
+    ui_blocks: ClassVar[tuple[DeclarativeBlock, ...]] = (
+        DeclarativeBlock(("info", "action")),
+        DeclarativeBlock(("updates", "execution_session")),
+    )
+    ui_sections: ClassVar[dict[str, UiSection]] = {
+        "group:updates": UiSection(collapsible=True, default_collapsed=False),
+        "group:execution_session": UiSection(collapsible=True, default_collapsed=True),
+    }
 
     @ui_visibility("game.game_id")
     def _hide_game_binding(self) -> UiVisibility:
@@ -234,55 +356,57 @@ class MaaNikkiConfig(ScriptEntry):
     def _inherited_device_visibility(self) -> UiVisibility:
         return UiVisibility.HIDE
 
-    @ui_visibility("execution_session.target")
-    def _hide_execution_session(self) -> UiVisibility:
-        return UiVisibility.HIDE
+    @ui_visibility("info.failure_replay_enabled")
+    def _failure_replay_visibility(self) -> UiVisibility:
+        return (
+            UiVisibility.SHOW
+            if Plugin.services.get("obs.save_replay") is not None
+            else UiVisibility.HIDE
+        )
+
+    @ui_visibility("action.last_action_result")
+    def _disable_last_action_result(self) -> UiVisibility:
+        return UiVisibility.DISABLE
 
     class Info(ScriptEntry.Info):
-        name: str = Field(default="MaaNikki", description="托管名称")
+        name: Annotated[str, ui(span=16)] = Field(
+            default="MaaNikki", description="托管名称"
+        )
+        exe_name: Annotated[str, ui(span=8)] = Field(
+            default=DEFAULT_EXE_NAME,
+            description="主程序文件名（一般保持默认 MaaNikki.exe）",
+        )
         install_dir: Annotated[FolderPath, ui(span=24)] = Field(
             default=None,
-            description="MaaNikki 安装根目录（含可执行文件与 interface.json）",
-        )
-        exe_name: Annotated[str, ui(span=12)] = Field(
-            default=DEFAULT_EXE_NAME,
-            description="MaaNikki 可执行文件名",
+            description="MaaNikki 安装目录（包含 MaaNikki.exe 与 interface.json）",
         )
         if_elevated: Annotated[bool, ui(span=8)] = Field(
             default=False,
-            description="以管理员权限启动（UAC 提权）",
+            description="以管理员权限启动 MaaNikki",
         )
         if_kill_on_cancel: Annotated[bool, ui(span=8)] = Field(
             default=True,
-            description="取消或超时后强制结束残留进程",
+            description="任务取消或超时时自动结束残留进程",
         )
         attach_failure_screenshots: Annotated[bool, ui(span=8)] = Field(
             default=True,
-            description="失败或部分失败时附带最新诊断截图到通知",
+            description="出错或部分失败时在通知中附带最新截图",
+        )
+        failure_replay_enabled: Annotated[bool, ui(span=8)] = Field(
+            default=False,
+            description="出错或部分失败时自动保存 OBS 失败回放",
         )
         proxy_times_limit: Annotated[int, ui(span=8)] = Field(
             default=0,
             ge=0,
             le=9999,
-            description="每日代理次数上限（0 表示不限）",
+            description="每日运行次数上限（0 表示不限制）",
         )
         run_times_limit: Annotated[int, ui(span=8)] = Field(
             default=2,
             ge=1,
             le=10,
-            description="单轮最大重试次数",
-        )
-        run_timeout_minutes: Annotated[int, ui(span=8)] = Field(
-            default=60,
-            ge=5,
-            le=360,
-            description="单次运行总超时（分钟）",
-        )
-        stall_timeout_minutes: Annotated[int, ui(span=8)] = Field(
-            default=15,
-            ge=2,
-            le=120,
-            description="状态与日志无变化停滞超时（分钟）",
+            description="单轮失败后的最大重试次数",
         )
         partial_failure_policy: Annotated[
             PartialFailurePolicy,
@@ -290,25 +414,37 @@ class MaaNikkiConfig(ScriptEntry):
             ui(span=8),
         ] = Field(
             default=PartialFailurePolicy.WARN_AND_PASS,
-            description="退出码 2（部分失败）处理策略",
+            description="仅部分任务失败时的处理方式",
+        )
+        run_timeout_minutes: Annotated[int, ui(span=12)] = Field(
+            default=60,
+            ge=5,
+            le=360,
+            description="单次运行总超时时长（分钟）",
+        )
+        stall_timeout_minutes: Annotated[int, ui(span=12)] = Field(
+            default=15,
+            ge=2,
+            le=120,
+            description="长时间无进展时的超时时长（分钟）",
         )
         poll_interval_seconds: Annotated[float, ui(span=8)] = Field(
             default=2.0,
             ge=0.5,
             le=30.0,
-            description="HTTP 状态与日志轮询间隔（秒）",
+            description="运行状态与日志刷新间隔（秒）",
         )
         graceful_stop_timeout_seconds: Annotated[float, ui(span=8)] = Field(
             default=20.0,
             ge=3.0,
             le=120.0,
-            description="优雅停机等待超时（秒）",
+            description="请求正常退出后的最长等待时长（秒）",
         )
         startup_control_timeout_seconds: Annotated[float, ui(span=8)] = Field(
             default=30.0,
             ge=5.0,
             le=180.0,
-            description="等待控制文件就绪超时（秒）",
+            description="启动后等待程序就绪的最长时长（秒）",
         )
         notes: Annotated[str, ui(widget="textarea", span=24)] = Field(
             default="",
@@ -320,5 +456,163 @@ class MaaNikkiConfig(ScriptEntry):
         def _check_exe_name(cls, value: str) -> str:
             return _validate_exe_filename(value)
 
-    info: Info = Field(default_factory=Info, description="脚本信息")
+    class Action(ConfigGroup):
+        discover_game_id: Annotated[
+            str,
+            select(option_source="games"),
+            ui(span=24),
+        ] = Field(
+            default=GAME_DISCOVERY_AUTO,
+            description="默认自动扫描常见目录与游戏管理，也可指定一个 MAS 游戏管理条目作为查找来源",
+        )
+        discover_install: Trigger = trigger(
+            timeout=30,
+            description="按所选查找来源自动定位 MaaNikki 安装目录并填入",
+        )
+        test_contract: Trigger = trigger(
+            timeout=30,
+            description="检查安装目录是否有效并读取可用的 MaaNikki 实例列表",
+        )
+        last_action_result: Annotated[str, ui(span=24)] = Field(
+            default="",
+            description="最近一次查找或环境检查的结果",
+        )
+
+    class Updates(ConfigGroup):
+        mode: Annotated[
+            UpdateMode,
+            select(),
+            ui(span=8),
+        ] = Field(
+            default=UpdateMode.OFF,
+            description="任务开始前是否自动检查或更新 MaaNikki",
+        )
+        source: Annotated[
+            UpdateSource,
+            select(),
+            ui(span=8, show_when={"updates.mode": ["check_only", "auto_apply"]}),
+        ] = Field(
+            default=UpdateSource.AUTO,
+            description="更新下载来源（自动优先 Mirror 酱 / GitHub / Mirror 酱）",
+        )
+        channel: Annotated[
+            UpdateChannel,
+            select(),
+            ui(span=8, show_when={"updates.mode": ["check_only", "auto_apply"]}),
+        ] = Field(
+            default=UpdateChannel.STABLE,
+            description="更新版本频道（正式版 / 尝鲜版）",
+        )
+        mirror_cdk: Annotated[
+            str,
+            encrypted(),
+            ui(
+                span=12,
+                show_when={
+                    "updates.mode": ["check_only", "auto_apply"],
+                    "updates.source": ["auto", "mirrorchyan"],
+                },
+            ),
+        ] = Field(
+            default="",
+            description="Mirror 酱 CDK（加密保存，仅通过环境变量安全传递给 MaaNikki）",
+        )
+        github_pat: Annotated[
+            str,
+            encrypted(),
+            ui(
+                span=12,
+                show_when={
+                    "updates.mode": ["check_only", "auto_apply"],
+                    "updates.source": ["auto", "github"],
+                },
+            ),
+        ] = Field(
+            default="",
+            description="GitHub 访问令牌（可选，用于避免限流，加密保存）",
+        )
+        proxy_url: Annotated[
+            str,
+            ui(span=24, show_when={"updates.mode": ["check_only", "auto_apply"]}),
+        ] = Field(
+            default="",
+            description="更新代理地址（可选，支持 http://、https://、socks5://）",
+        )
+
+        @field_validator("proxy_url")
+        @classmethod
+        def _check_proxy_url(cls, value: str) -> str:
+            return validate_proxy_url_or_empty(value)
+
+    info: Info = Field(default_factory=Info, description="基础与运行设置")
+    action: Action = Field(default_factory=Action, description="快速定位与环境检查")
+    updates: Updates = Field(default_factory=Updates, description="自动更新设置")
     users: ConfigCollection[MaaNikkiUserConfig] = collection(MaaNikkiUserConfig)
+
+    @trigger_field("action.discover_install")
+    async def _discover_install(self) -> None:
+        """探测本机常见目录或所选 MAS 游戏管理条目中的 MaaNikki 安装并写回路径。"""
+        try:
+            selected_name, game_roots = resolve_game_discovery_roots(
+                game_entry_id=self.action.discover_game_id,
+            )
+        except SessionError as exc:
+            message = f"查找失败：{exc}"
+            self.action.last_action_result = message
+            await self.commit()
+            raise PluginError(message) from exc
+
+        if selected_name is not None:
+            found = discover_installation(
+                exe_name=self.info.exe_name,
+                search_roots=game_roots,
+            )
+            if found is None:
+                message = (
+                    f"未在所选游戏管理条目「{selected_name}」的目录或同级 MaaNikki "
+                    f"目录中找到 {self.info.exe_name}，请手动选择安装目录"
+                )
+                self.action.last_action_result = message
+                await self.commit()
+                raise PluginError(message)
+            self.info.install_dir = found
+            self.action.last_action_result = (
+                f"已从游戏管理「{selected_name}」定位到 MaaNikki 目录：{found}"
+            )
+            await self.commit()
+            return
+
+        found = discover_installation(
+            exe_name=self.info.exe_name,
+            extra_roots=game_roots,
+        )
+        if found is None:
+            message = f"未在常见目录或 MAS 游戏管理路径中找到 {self.info.exe_name}，请手动选择安装目录"
+            self.action.last_action_result = message
+            await self.commit()
+            raise PluginError(message)
+        self.info.install_dir = found
+        self.action.last_action_result = f"已定位到 MaaNikki 安装目录：{found}"
+        await self.commit()
+
+    @trigger_field("action.test_contract")
+    async def _test_contract(self) -> None:
+        """校验安装目录并读取 MaaNikki 可用实例列表。"""
+        try:
+            exe_path = validate_installation(
+                install_dir=self.info.install_dir,
+                exe_name=self.info.exe_name,
+            )
+            hints = check_installation_hints(install_dir=exe_path.parent)
+            instances = await list_instances(exe_path=exe_path)
+        except SessionError as exc:
+            message = f"环境检查失败：{exc}"
+            self.action.last_action_result = message
+            await self.commit()
+            raise PluginError(message) from exc
+        names = "、".join(instances) if instances else "（暂无实例）"
+        hint_suffix = f"；提示：{'；'.join(hints)}" if hints else ""
+        self.action.last_action_result = (
+            f"环境检查通过：已检测到 {len(instances)} 个实例（{names}）{hint_suffix}"
+        )
+        await self.commit()

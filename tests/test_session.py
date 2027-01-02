@@ -445,6 +445,36 @@ class TestSession(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stop_called.is_set())
         self.assertFalse(cfg.control_path.exists())
 
+    def test_collect_diagnostic_images_auto_compresses_oversized_png_to_jpeg(self) -> None:
+        from PIL import Image
+
+        from maanikki_adapter.session import collect_diagnostic_images
+
+        diag_dir = self.root / "debug" / "on_error"
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        big_png = diag_dir / "uhd_error.png"
+        # 生成带渐变的 2560x1440 RGBA PNG，再用较小 max_bytes 触发压缩路径
+        img = Image.new("RGBA", (2560, 1440), (40, 80, 120, 255))
+        pixels = img.load()
+        assert pixels is not None
+        for y in range(0, 1440, 4):
+            for x in range(0, 2560, 4):
+                pixels[x, y] = ((x * 7) % 256, (y * 11) % 256, ((x + y) * 5) % 256, 255)
+        img.save(big_png, format="PNG")
+        orig_size = big_png.stat().st_size
+        self.assertGreater(orig_size, 120_000)
+
+        results = collect_diagnostic_images(
+            diagnostics_dir="debug/on_error",
+            install_dir=self.root,
+            image_id_prefix="mn-uhd",
+            max_bytes=120_000,
+        )
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].mime_type, "image/jpeg")
+        self.assertLessEqual(len(results[0].data), 120_000)
+        self.assertTrue(results[0].data.startswith(b"\xff\xd8\xff"))
+
 
 if __name__ == "__main__":
     unittest.main()

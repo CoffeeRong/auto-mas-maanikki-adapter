@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import re
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -32,6 +33,7 @@ from .contract import (
     STATE_PATH,
     ContractError,
     ControlInfo,
+    InstanceRuntimeState,
     RunReport,
     RuntimeLogEntry,
     build_autostart_args,
@@ -55,6 +57,7 @@ _ANSI_ESCAPE_RE = re.compile(
 ClockFn = Callable[[], float]
 SleepFn = Callable[[float], Awaitable[None]]
 LogCallback = Callable[[tuple[RuntimeLogEntry, ...]], Awaitable[None]]
+StateCallback = Callable[[InstanceRuntimeState], Awaitable[None]]
 ProcessManagerFactory = Callable[[], ProcessManager]
 HttpClientFactory = Callable[[], httpx.AsyncClient]
 HookProcessRunner = Callable[..., Awaitable[ProcessResult]]
@@ -220,6 +223,80 @@ def check_installation_hints(*, install_dir: Path) -> tuple[str, ...]:
     return tuple(hints)
 
 
+def _default_discovery_candidates() -> tuple[Path, ...]:
+    home = Path.home()
+    candidates: list[Path] = [
+        home / "MaaNikki",
+        home / "Desktop" / "MaaNikki",
+        home / "Downloads" / "MaaNikki",
+    ]
+    if sys.platform == "win32":
+        for drive in ("D", "C", "E", "F"):
+            candidates.extend(
+                (
+                    Path(f"{drive}:/Game/MaaNikki"),
+                    Path(f"{drive}:/Games/MaaNikki"),
+                    Path(f"{drive}:/MaaNikki"),
+                )
+            )
+    return tuple(candidates)
+
+
+def expand_discovery_roots_from_paths(
+    paths: Sequence[Path | str | None],
+) -> tuple[Path, ...]:
+    """从游戏管理条目路径推导候选 MaaNikki 安装目录（优先自身目录，其次同级 ``MaaNikki``）。"""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(candidate: Path) -> None:
+        if candidate not in seen:
+            seen.add(candidate)
+            roots.append(candidate)
+
+    for raw in paths:
+        if raw is None or not str(raw).strip():
+            continue
+        path = Path(str(raw).strip())
+        base = path if path.suffix == "" and path.is_dir() else path.parent
+        _add(base)
+        for ancestor in list(base.parents)[:2]:
+            _add(ancestor / "MaaNikki")
+    return tuple(roots)
+
+
+def discover_installation(
+    *,
+    exe_name: str = DEFAULT_EXE_NAME,
+    search_roots: Sequence[Path] | None = None,
+    extra_roots: Sequence[Path] = (),
+) -> Path | None:
+    """只读探测常见路径或指定候选目录中的 MaaNikki 安装根目录（优先包含 ``interface.json``）。"""
+    safe_exe = _normalize_exe_name(exe_name)
+    candidates = (
+        tuple(search_roots)
+        if search_roots is not None
+        else (*extra_roots, *_default_discovery_candidates())
+    )
+    fallback: Path | None = None
+    seen: set[Path] = set()
+    for raw in candidates:
+        root = Path(raw)
+        if root in seen:
+            continue
+        seen.add(root)
+        try:
+            if not root.is_dir() or not (root / safe_exe).is_file():
+                continue
+            if (root / "interface.json").is_file():
+                return root
+            if fallback is None:
+                fallback = root
+        except OSError:
+            continue
+    return fallback
+
+
 def _strip_and_bound_output(raw: str, *, max_chars: int = MAX_HOOK_OUTPUT_CHARS) -> str:
     cleaned = sanitize_log_message(_ANSI_ESCAPE_RE.sub("", raw))
     if len(cleaned) <= max_chars:
@@ -356,6 +433,59 @@ async def run_hook_script(
     )
 
 
+_JPEG_QUALITY_PRIMARY = 85
+_JPEG_QUALITY_FALLBACK = 72
+_COMPRESS_MAX_EDGES = (1920, 1600, 1280, 960)
+
+
+def _compress_oversized_image(
+    file_path: Path,
+    *,
+    max_bytes: int,
+) -> tuple[bytes, str] | None:
+    """将超出体积上限的高分辨率截图缩放并转码为 JPEG（质量 85，与宿主口径一致）。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        logger.warning(f"Pillow 未安装，无法压缩超限诊断截图，跳过: {file_path}")
+        return None
+    try:
+        with Image.open(file_path) as opened:
+            rgba = opened.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.split()[3])
+            base_rgb = background
+    except Exception as exc:
+        logger.warning(f"打开超限诊断截图失败，跳过压缩: {file_path}: {exc}")
+        return None
+
+    attempts: list[tuple[int, int]] = [
+        (edge, _JPEG_QUALITY_PRIMARY) for edge in _COMPRESS_MAX_EDGES
+    ]
+    attempts.append((_COMPRESS_MAX_EDGES[-1], _JPEG_QUALITY_FALLBACK))
+    for max_edge, quality in attempts:
+        candidate = base_rgb.copy()
+        if max(candidate.size) > max_edge:
+            candidate.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        try:
+            candidate.save(buf, format="JPEG", quality=quality, optimize=True)
+        except Exception as exc:
+            logger.warning(f"JPEG 压缩诊断截图失败，跳过: {file_path}: {exc}")
+            return None
+        payload = buf.getvalue()
+        if 0 < len(payload) <= max_bytes:
+            logger.info(
+                f"诊断截图超限已自动压缩转码: {file_path.name} -> "
+                f"{candidate.size[0]}x{candidate.size[1]} JPEG ({len(payload)} 字节)"
+            )
+            return payload, "image/jpeg"
+    logger.warning(
+        f"诊断截图经缩放与 JPEG 压缩后仍超过上限（>{max_bytes} 字节），跳过: {file_path}"
+    )
+    return None
+
+
 def collect_diagnostic_images(
     *,
     diagnostics_dir: str | Path,
@@ -418,15 +548,16 @@ def collect_diagnostic_images(
                 logger.warning(f"跳过空的诊断截图文件: {file_path}")
                 continue
             if size > max_bytes:
-                logger.warning(
-                    f"诊断截图超过通知大小上限（{size} > {max_bytes} 字节），跳过: {file_path}"
-                )
-                continue
-            data = file_path.read_bytes()
+                compressed = _compress_oversized_image(file_path, max_bytes=max_bytes)
+                if compressed is None:
+                    continue
+                data, mime_type = compressed
+            else:
+                data = file_path.read_bytes()
+                mime_type = IMAGE_MIME_BY_SUFFIX[file_path.suffix.lower()]
         except OSError as exc:
             logger.warning(f"读取诊断截图内容失败，跳过: {file_path}: {exc}")
             continue
-        mime_type = IMAGE_MIME_BY_SUFFIX[file_path.suffix.lower()]
         index = len(selected) + 1
         selected.append(
             DiagnosticImage(
@@ -559,6 +690,7 @@ class MaaNikkiSession:
         config: SessionConfig,
         *,
         on_logs: LogCallback | None = None,
+        on_state: StateCallback | None = None,
         clock: ClockFn | None = None,
         sleep: SleepFn | None = None,
         process_manager_factory: ProcessManagerFactory | None = None,
@@ -567,6 +699,7 @@ class MaaNikkiSession:
         """初始化会话依赖与运行态属性，避免隐式全局状态。"""
         self._config = config
         self._on_logs = on_logs
+        self._on_state = on_state
         self._clock: ClockFn = clock or time.monotonic
         self._sleep: SleepFn = sleep or asyncio.sleep
         self._process_factory: ProcessManagerFactory = (
@@ -828,6 +961,8 @@ class MaaNikkiSession:
                 if state is not None and state.progress_signature != self._last_state_signature:
                     self._last_state_signature = state.progress_signature
                     progressed = True
+                    if self._on_state is not None:
+                        await self._on_state(state)
             else:
                 logger.warning(f"轮询 {STATE_PATH} 返回状态码 {state_resp.status_code}")
         except (httpx.HTTPError, ContractError) as exc:

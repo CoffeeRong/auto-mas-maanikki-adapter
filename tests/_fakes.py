@@ -114,6 +114,7 @@ class FakeProcessManager:
                     "null_stream_to_pipe": null_stream_to_pipe,
                     "elevated": elevated,
                     "owned": owned,
+                    "env": env,
                 },
             )
         )
@@ -226,6 +227,16 @@ def install_auto_mas_core_stub() -> None:
     _TS_PATTERN = re.compile(r"^\d{8}-\d{6}(?:-\d+)?$")
     _META_FILES = frozenset({"_mas_base", "_mas_mode"})
 
+    @dataclass(frozen=True)
+    class DeclarativeBlock:
+        groups: tuple[str, ...]
+
+    @dataclass(frozen=True)
+    class UiSection:
+        step: str | None = None
+        collapsible: bool = False
+        default_collapsed: bool = False
+
     class UiVisibility(str, Enum):
         SHOW = "show"
         HIDE = "hide"
@@ -282,6 +293,14 @@ def install_auto_mas_core_stub() -> None:
     class UiMarker:
         widget: str | None = None
         span: int | None = None
+        show_when: Mapping[str, Any] | None = None
+
+    @dataclass(frozen=True)
+    class EncryptedMarker:
+        pass
+
+    def encrypted() -> EncryptedMarker:
+        return EncryptedMarker()
 
     def select(
         *,
@@ -299,12 +318,37 @@ def install_auto_mas_core_stub() -> None:
             depends_on=tuple(depends_on.items()) if depends_on else (),
         )
 
-    def ui(*, widget: str | None = None, span: int | None = None) -> UiMarker:
-        return UiMarker(widget=widget, span=span)
+    def ui(
+        *,
+        widget: str | None = None,
+        span: int | None = None,
+        show_when: Mapping[str, Any] | None = None,
+    ) -> UiMarker:
+        return UiMarker(widget=widget, span=span, show_when=show_when)
 
     def ui_visibility(path: str) -> Callable[[Callable[..., UiVisibility]], Callable[..., UiVisibility]]:
         def decorator(func: Callable[..., UiVisibility]) -> Callable[..., UiVisibility]:
             setattr(func, "__ui_visibility_path__", path)
+            return func
+
+        return decorator
+
+    class PluginError(RuntimeError):
+        def __init__(self, message: str, *, payload: dict[str, Any] | None = None) -> None:
+            super().__init__(message)
+            self.payload = payload
+
+    Trigger = UUID | None
+
+    def trigger(*, timeout: float, description: str | None = None) -> Any:
+        return Field(default=None, description=description)
+
+    def trigger_field(
+        path: str, *, finish_on_cancel: bool = False
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+            setattr(func, "__trigger_field_path__", path)
+            setattr(func, "__trigger_finish_on_cancel__", finish_on_cancel)
             return func
 
         return decorator
@@ -422,9 +466,18 @@ def install_auto_mas_core_stub() -> None:
         def model_post_init(self, __context: Any) -> None:
             super().model_post_init(__context)
             self._completion_details: tuple[str, ...] = ()
+            self._published_log_analysis: list[tuple[tuple[Any, ...], str | None]] = []
 
         def set_completion_details(self, lines: tuple[str, ...]) -> None:
             self._completion_details = tuple(lines)
+
+        async def publish_log_analysis(
+            self,
+            *,
+            nodes: tuple[Any, ...],
+            close_reason: str | None = None,
+        ) -> None:
+            self._published_log_analysis.append((tuple(nodes), close_reason))
 
         @property
         def status(self) -> str:
@@ -517,6 +570,21 @@ def install_auto_mas_core_stub() -> None:
         editor_scope: Literal["user", "script"] | None = None
         editor_events: tuple[Literal["enter", "save", "leave"], ...] = ("enter", "save")
 
+    ExecutionSessionCheckReason = Literal[
+        "unsupported_config",
+        "unsupported_platform",
+        "unsupported_session",
+        "missing_dependency",
+    ]
+
+    @dataclass(frozen=True)
+    class _StubSessionRef:
+        kind: str = "main"
+
+    @dataclass(frozen=True)
+    class ExecutionSessionCheckContext:
+        session: Any = _StubSessionRef()
+
     @dataclass(frozen=True)
     class ScriptTypeDecl:
         script_type: type[ScriptEntry]
@@ -531,6 +599,7 @@ def install_auto_mas_core_stub() -> None:
         activity_game: str | None = None
         supports_mod_avd: bool = False
         restore_pools: tuple[ConfigRestorePool, ...] = ()
+        execution_session_check: Callable[..., Any] | None = None
 
     class ScriptAdapterPlugin:
         script_type_key: ClassVar[str] = ""
@@ -636,6 +705,14 @@ def install_auto_mas_core_stub() -> None:
         data: list[ComboBoxItem] = Field(default_factory=list)
 
     HistoryStatus = Literal["success", "error", "skipped", "cancelled"]
+    HistoryAttachmentKind = Literal["log", "image", "video", "diagnostic"]
+
+    class HistoryAttachmentInput(BaseModel):
+        path: Path
+        kind: HistoryAttachmentKind
+        role: str
+        display_name: str
+        archive_mode: Literal["move", "copy"] = "move"
 
     class HistoryWrite(BaseModel):
         time: datetime
@@ -645,6 +722,23 @@ def install_auto_mas_core_stub() -> None:
         message: str
         logs: str
         data: dict[str, Any] = Field(default_factory=dict)
+        attachments: list[HistoryAttachmentInput] = Field(default_factory=list)
+
+    NodeDisplayStatus = Literal[
+        "success", "skipped", "failed", "exception", "running", "warning", "info"
+    ]
+
+    class Node(BaseModel, frozen=True):
+        sequence: int
+        node_type: str
+        text: str
+        source: Literal["file", "push", "mas", "custom"]
+        timestamp: float | None = None
+        node_id: str | None = None
+        revision: int = 1
+        withdrawn: bool = False
+        status: NodeDisplayStatus = "info"
+        attributes: tuple[Any, ...] = ()
 
     def image_reference(image_id: str) -> str:
         return f"notify-image://{image_id}"
@@ -767,9 +861,20 @@ def install_auto_mas_core_stub() -> None:
                 }
             )
 
+    class _StubServices:
+        def __init__(self) -> None:
+            self._items: dict[str, Any] = {}
+
+        def get(self, name: str, default: Any = None) -> Any:
+            return self._items.get(name, default)
+
+    class _StubPlugin:
+        services = _StubServices()
+
     class _StubConfig:
         data_path = Path("data")
         ScriptConfig: dict[UUID, Any] = {}
+        GameConfig: dict[UUID, Any] = {}
 
     class _StubArchive:
         META_FILE_NAMES = _META_FILES
@@ -834,12 +939,16 @@ def install_auto_mas_core_stub() -> None:
             "ConfigCollection": ConfigCollection,
             "ConfigGroup": ConfigGroup,
             "ConfigRestorePool": ConfigRestorePool,
+            "DeclarativeBlock": DeclarativeBlock,
             "DeviceHandle": DeviceHandle,
+            "ExecutionSessionCheckReason": ExecutionSessionCheckReason,
             "FilePath": Annotated[Path | None, "FilePath"],
             "FolderPath": Annotated[Path | None, "FolderPath"],
             "History": _StubHistory(),
             "LogRecord": LogRecord,
             "ModeWorker": ModeWorker,
+            "Plugin": _StubPlugin,
+            "PluginError": PluginError,
             "RestoreContext": RestoreContext,
             "ScriptAdapterPlugin": ScriptAdapterPlugin,
             "ScriptConfigWorker": ScriptConfigWorker,
@@ -852,13 +961,18 @@ def install_auto_mas_core_stub() -> None:
             "TaskMode": TaskMode,
             "TaskScriptItem": TaskScriptItem,
             "TaskUserItem": TaskUserItem,
+            "Trigger": Trigger,
+            "UiSection": UiSection,
             "UiVisibility": UiVisibility,
             "UserEntry": UserEntry,
             "UserExpander": UserExpander,
             "Virtual": Any,
             "collection": collection,
+            "encrypted": encrypted,
             "plugin_route": plugin_route,
             "select": select,
+            "trigger": trigger,
+            "trigger_field": trigger_field,
             "ui": ui,
             "ui_visibility": ui_visibility,
             "virtual_field": virtual_field,
@@ -894,10 +1008,22 @@ def install_auto_mas_core_stub() -> None:
         {
             "ComboBoxItem": ComboBoxItem,
             "ComboBoxOut": ComboBoxOut,
+            "HistoryAttachmentInput": HistoryAttachmentInput,
             "HistoryStatus": HistoryStatus,
             "HistoryWrite": HistoryWrite,
         }
     )
+
+    log_flow_mod = types.ModuleType("auto_mas_core.log_flow")
+    log_flow_mod.__dict__.update(
+        {
+            "Node": Node,
+            "NodeDisplayStatus": NodeDisplayStatus,
+        }
+    )
+
+    exec_session_mod = types.ModuleType("auto_mas_core.execution_session")
+    exec_session_mod.__dict__["is_worker"] = lambda: False
 
     cfg_utils_mod = types.ModuleType("auto_mas_core.host.utils_common_config")
     cfg_utils_mod.__dict__["archive"] = _StubArchive
@@ -913,10 +1039,25 @@ def install_auto_mas_core_stub() -> None:
         }
     )
 
+    adapters_mod = types.ModuleType("auto_mas_core.adapters")
+    adapters_script_mod = types.ModuleType("auto_mas_core.adapters.script")
+    adapters_script_mod.__dict__.update(
+        {
+            "ExecutionSessionCheckContext": ExecutionSessionCheckContext,
+            "ExecutionSessionCheckReason": ExecutionSessionCheckReason,
+            "ScriptAdapterPlugin": ScriptAdapterPlugin,
+            "ScriptTypeDecl": ScriptTypeDecl,
+        }
+    )
+
     sys.modules["auto_mas_core"] = root
+    sys.modules["auto_mas_core.adapters"] = adapters_mod
+    sys.modules["auto_mas_core.adapters.script"] = adapters_script_mod
     sys.modules["auto_mas_core.utils"] = utils_mod
     sys.modules["auto_mas_core.notify"] = notify_mod
     sys.modules["auto_mas_core.host"] = host_mod
     sys.modules["auto_mas_core.host.models_schema"] = schema_mod
+    sys.modules["auto_mas_core.log_flow"] = log_flow_mod
+    sys.modules["auto_mas_core.execution_session"] = exec_session_mod
     sys.modules["auto_mas_core.host.models_task"] = models_task_mod
     sys.modules["auto_mas_core.host.utils_common_config"] = cfg_utils_mod

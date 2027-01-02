@@ -107,12 +107,25 @@ class TestContractParsing(unittest.TestCase):
     def test_parse_maa_state_and_logs_delta(self) -> None:
         state = parse_maa_state(
             '{"instances":{"inst-1":{"is_running":true,"connected":true,'
-            '"resource_loaded":true,"tasker_inited":true,"task_run_state":{"step":1}}}}',
+            '"resource_loaded":true,"tasker_inited":true,'
+            '"task_run_state":{"overall_status":"Running",'
+            '"pending_task_ids":[102,101],'
+            '"mappings":{"101":"日常收集","102":"登录签到"},'
+            '"statuses":{"登录签到":"succeeded","日常收集":"running","额外奖励":"pending"}}}}}',
             instance_id="inst-1",
         )
         self.assertIsNotNone(state)
         assert state is not None
         self.assertTrue(state.is_running)
+        self.assertEqual(state.overall_status, "Running")
+        self.assertEqual(
+            [(item.order, item.task_id, item.status) for item in state.task_items],
+            [
+                (1, "登录签到", "succeeded"),
+                (2, "日常收集", "running"),
+                (3, "额外奖励", "pending"),
+            ],
+        )
 
         delta1, seen1 = parse_logs_delta(
             '{"inst-1":[{"id":"1","timestamp":"04:01","type":"info","message":"启动"}]}',
