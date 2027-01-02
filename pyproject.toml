@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-mas-maanikki-adapter"
-version = "0.1.0b4"
+version = "0.1.0b5"
 description = "AUTO-MAS MaaNikki 专项适配插件"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
